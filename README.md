@@ -1,8 +1,8 @@
 # Astra Math
 
-Astra Math is a planned Rust library for 3D geometry and motion in nested reference frames. Its first goal is to make the distinction between a point, a direction and the velocity of a point explicit.
+Astra Math is a Rust library for 3D geometry, moving reference frames, gravity and two-body motion. A single library target, `astra_math`, provides all four modules with `std`, double precision and no external dependencies. The API is experimental.
 
-This repository currently contains design notes and mathematical reference cases. There is no published crate or stable API yet.
+Use a Rust 2024 toolchain. Run `cargo test --locked` from this directory, or `cargo doc --locked --no-deps` to build the API reference. The [design](docs/design.md) explains the conventions and numerical limits. The [test guide](docs/tdd.md) covers analytical examples, heap checks and benchmarking.
 
 ## A test case for moving frames
 
@@ -21,6 +21,8 @@ Here `ω` is the frame's angular velocity relative to its parent, expressed in p
 
 A useful round-trip test transforms both position and velocity into the parent frame, then back into the local frame. It must recover the original point and zero local velocity within the chosen numerical tolerance.
 
+See the [moving-frame tests](tests/frames.rs) for this example and the [public API test](tests/public_api.rs) for a point released from a rotating arm into a circular orbit.
+
 ## Research
 
-[Moving frames, gravity and two-body motion](research/2026-12-29/README.md) describes the planned single-crate layout and gives reproducible numerical examples, including both sides of escape speed.
+[Moving frames, gravity and two-body motion](research/2026-12-29/README.md) records the original design and gives reproducible numerical examples, including both sides of escape speed. The archive is separate from the build and test inputs.

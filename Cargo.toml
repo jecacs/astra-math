@@ -1,0 +1,14 @@
+[package]
+name = "astra-math"
+version = "0.1.0"
+edition = "2024"
+description = "Three-dimensional geometry, moving frames, gravity and two-body motion"
+include = ["/Cargo.toml", "/Cargo.lock", "/src/", "/tests/", "/benches/", "/README.md", "/docs/"]
+
+[[test]]
+name = "allocations"
+harness = false
+
+[[bench]]
+name = "kernels"
+harness = false
