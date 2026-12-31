@@ -32,7 +32,8 @@ pub enum Error {
     DegenerateOrbit,
     /// A required value or numerical scale is outside the supported range.
     OutOfRange,
-    /// The solver exhausted its bounded search or iteration budget.
+    /// The bounded solve could not establish a finite root within the
+    /// time equation's rounding allowance.
     NoConvergence,
 }
 
@@ -48,7 +49,7 @@ impl fmt::Display for Error {
             Self::SingularOrigin => "the displacement from the point source is zero",
             Self::DegenerateOrbit => "the orbit has unresolved or zero angular momentum",
             Self::OutOfRange => "a required value is outside the supported numerical range",
-            Self::NoConvergence => "the solver exhausted its search or iteration budget",
+            Self::NoConvergence => "the bounded solver could not establish a root within the time equation's rounding allowance",
         })
     }
 }

@@ -21,8 +21,22 @@ const NEAR_ESCAPE_ALPHA: f64 = 1e-6;
 // times the starting radius. A nearly cancelled velocity needs its own
 // phase resolution check there, even above the long unbound threshold.
 const NEAR_ESCAPE_ELLIPTIC_ALPHA: f64 = 1.0 / 1024.0;
+// Near escape, an endpoint beyond the semi-major axis keeps a certified radial
+// sign. No error bound produces this limit. It is a choice, the smallest power
+// of two above the protected cases, which reach α = 1/500. Such an endpoint is
+// at least 256 starting radii away and the apoapsis at least 511.
+const CERTIFIED_SIGN_ALPHA: f64 = 1.0 / 256.0;
+// Largest 1 - e² for which an arc without a removed period needs an estimate
+// of its final velocity. On every other ellipse the energy and phase errors of
+// such an arc change the velocity by less than 1e-9 of its size.
+const ELONGATED: f64 = 1.0 / 128.0;
 const COMPENSATED_ENERGY_ROUNDOFF: f64 = ROUNDING_GUARD * f64::EPSILON;
 const ROOT_TOLERANCE: f64 = 8.0 * f64::EPSILON;
+// Rounding of the evaluated time equation relative to the sum of the
+// magnitudes of its terms. Counting operations gives at most 3.25ε for the
+// series and for the trigonometric form over one turn, and less than 6ε for
+// the exponential form.
+const TIME_EQUATION_ROUNDOFF: f64 = 6.0 * f64::EPSILON;
 
 /// A state relative to the attracting center in right-handed inertial axes.
 /// The caller chooses the basis and owns the epoch.
@@ -48,10 +62,52 @@ pub struct InertialState {
 /// Once the arc reaches half a period,
 /// time reduction also requires an estimated phase uncertainty of at most 1e-7.
 /// The elapsed half-period test accounts for uncertainty in the orbital energy.
-/// A tangential departure near an odd half-turn or a folded outer
-/// apsis can use a compensated signed phase before reconstruction. Near escape, a
-/// large-radius turning point also needs sufficient resolution of the
-/// velocity vector and its signed radial component.
+/// Near an apoapsis or the period limit a compensated time can replace the
+/// reduced one. A tangential departure that ends very close to an odd half-turn
+/// is reconstructed from its compensated offset instead.
+///
+/// Write α = 2 − |r₀||v₀|²/μ = |r₀|/a with the semi-major axis a, and e for
+/// the eccentricity. A start is tangential if its radial speed is at most
+/// `64 * f64::EPSILON` of the local circular speed. The phase limit does not
+/// bound the relative error of a small velocity. An estimate of that error, at
+/// most 1e-8, is also required in these cases and no others:
+///
+/// * a compensated time replaces the reduced one;
+/// * the final radius is at least a, periods were removed and the start is not
+///   tangential;
+/// * the final radius is at least a and larger than |r₀|, no period was
+///   removed, 1 − e² ≤ 2⁻⁷ and the start is not tangential;
+/// * the final radius is at least a, |α| < 2⁻¹⁰ and the mean anomaly can reach
+///   one radian;
+/// * an unreduced short arc starts resolvably beyond a, as defined below.
+///   For 1 − e² ≤ 2⁻⁷ the local estimate covers outward motion and possible
+///   radial cancellation. For any shape it also covers resolved outward
+///   starts or possible radial cancellation when the estimated radius
+///   interval includes the starting radius.
+///
+/// Any other tangential start is limited only by the phase policy. After many
+/// turns its velocity can be wrong by more than a relative 1e-8. The largest
+/// measured error is about 3e-7, close to the effect of rounding the inputs.
+///
+/// A bound start with α ≤ 2⁻⁸ whose final radius is at least a requires a
+/// certified radial sign. Here the apoapsis is at least 511 starting radii
+/// away. When rounding overlaps the energy threshold, compensated energy
+/// refines the classification, and an interval still touching it keeps the
+/// sign check. The returned state must express the physical sign or the call
+/// is out of range.
+///
+/// A short arc lasts at most a quarter of √(|r₀|³/μ). Its start is
+/// resolvably beyond a when α − 1 exceeds the estimated uncertainty in α.
+/// On an unreduced short arc from such a start, a second sign check applies
+/// when the initial motion along the signed arc is resolvably outward and
+/// rounding can hide the radius change. The sign of the initial dot can
+/// require compensated products even for a start classified as tangential
+/// by the phase calculation. A compensated radial product can also improve
+/// the velocity when the radius change is visible.
+///
+/// Other apsis arrivals are subject to the vector and phase limits described
+/// here. An unresolved sign of r·v can still be consistent with those limits.
+///
 /// The elapsed time's estimated uncertainty is checked against the local
 /// orbital time scale when the final radius is below the initial radius or
 /// when any periods were removed. The latter check includes uncertainty in
@@ -69,12 +125,18 @@ pub struct InertialState {
 /// [`Error::SingularOrigin`] for zero initial position. Rest and initial states
 /// whose position and velocity have relative angular separation at most
 /// `32 * f64::EPSILON` give [`Error::DegenerateOrbit`]. The test uses the
-/// exact represented components. Unsupported numerical scales,
-/// insufficient phase, radius or energy resolution and nonrepresentable output give
+/// exact represented components. Unsupported numerical scales, insufficient
+/// phase, radius, velocity or energy resolution and nonrepresentable output give
 /// [`Error::OutOfRange`]. The same error applies if the output position and
 /// velocity lose their relative angular separation at the initial-state limit.
-/// Exhausting the bounded search or iteration budget
-/// gives [`Error::NoConvergence`].
+///
+/// [`Error::NoConvergence`] means that no root was established. Either the
+/// bounded search or iteration budget ran out, or scales beyond the exponent
+/// range leave no finite sample on the far side of the root, or the bracket
+/// cannot shrink with finite samples of opposite residual signs and a
+/// residual within the rounding bound of the time equation. A root within
+/// that bound is usable when its time error resolves the endpoint. If that
+/// state or its time error cannot be resolved, the error is `OutOfRange`.
 ///
 /// ```
 /// use astra_math::geometry::{Point3, Vector3, Velocity};
@@ -149,6 +211,18 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
         && may_approach_apoapsis(alpha + raw_uncertainty, elapsed);
     let radial_speed = unit_position.dot(scaled_velocity);
     let starts_near_apsis = radial_speed.abs() <= ROUNDING_GUARD;
+    // Refine only when the cheap interval straddles the signed limit.
+    // Any remaining overlap uses the sign guard, including exact equality.
+    let near_escape = if alpha + raw_uncertainty <= CERTIFIED_SIGN_ALPHA {
+        true
+    } else if alpha - raw_uncertainty > CERTIFIED_SIGN_ALPHA {
+        false
+    } else {
+        let scaled = ScaledEnergy::new(position, velocity, mu, length_scale, speed_scale)?;
+        scaled.alpha_may_require_sign()
+    };
+    // |q × u|² = |u|² - σ² for a unit position q, so this compares 1 - e².
+    let elongated = alpha * (scaled_squared_speed - radial_speed * radial_speed) <= ELONGATED;
     // Inside the semi-major axis the initial elliptic mean anomaly is
     // within pi/2 of periapsis. This time screen allows a nonzero radial
     // component to shift arrival at apoapsis to either side of pi.
@@ -181,7 +255,7 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
         // apsis as periapsis, including when the orbit is nearly circular.
         let precise = match tangential_half_turn {
             Some(half_turns) if alpha > 0.0 && 1.0 - alpha > uncertainty => {
-                scaled.precise_apoapsis(alpha, uncertainty, seconds, half_turns)
+                scaled.precise_apoapsis(alpha, uncertainty, seconds, half_turns, near_escape)
             }
             _ => Ok(None),
         };
@@ -236,13 +310,10 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
         .map_or((nominal_time, radial_speed), |phase| {
             (phase.time, phase.radial_speed)
         });
-    let weak_tangential_epoch =
-        starts_near_apsis && alpha <= 1.0 && alpha * scaled_squared_speed < PHASE_RESOLUTION_LIMIT;
-    // A nonzero request can reduce to an apparent epoch identity. At
-    // a large-radius starting point, first check whether the true
-    // folded phase still fits the endpoint velocity budget.
-    let check_epoch_identity = time == 0.0 && alpha >= 1.5;
-    if time == 0.0 && !check_epoch_identity {
+    // A nonzero duration can reduce to zero even for a nearly circular
+    // outer start when the energy interval includes α = 1. Check the
+    // crossing and local phase before returning the initial state.
+    if time == 0.0 {
         return if !possible_crossing && resolved_local_phase(alpha, elapsed, nominal_time, 1.0) {
             Ok(initial)
         } else {
@@ -271,11 +342,7 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
         radial_speed: signed_radial_speed,
         incoming: incoming.as_ref(),
     };
-    let sample = if check_epoch_identity {
-        equation
-            .evaluate_ordinary(0.0, 0.0, 0.0, 0.0, 0.0)
-            .ok_or(Error::OutOfRange)?
-    } else if equation.incoming.is_some() {
+    let sample = if equation.incoming.is_some() {
         equation.solve::<true>(time.abs())?
     } else {
         equation.solve::<false>(time.abs())?
@@ -283,7 +350,8 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
     let radius = sample.radius;
     if radius <= sample.radius_roundoff
         || !resolved_local_phase(alpha, elapsed, nominal_time, radius)
-        || (equation.incoming.is_some() && !resolved_transit(alpha, elapsed, radius))
+        || (equation.incoming.is_some()
+            && !resolved_transit(alpha, ROUNDING_GUARD * elapsed.abs(), radius))
     {
         return Err(Error::OutOfRange);
     }
@@ -294,76 +362,98 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
         return Err(Error::OutOfRange);
     }
 
-    // The folded phase filter can detect a possible apoapsis before the
-    // solve, without classifying the rounded endpoint radius. Otherwise
-    // use the signed certificate on the outer half of the ellipse.
-    let check_signed_epoch = if folded {
-        !starts_near_apsis || weak_tangential_epoch
-    } else {
-        !starts_near_apsis && radius > 1.0
-    };
-    let mut short_direction = None;
-    let relative_time = time.abs() * (1.0 + ROUNDING_GUARD);
-    if !folded && alpha - 1.0 > energy_uncertainty && relative_time <= 0.25 {
-        let dot_scale = absolute_dot_scale(unit_position, scaled_velocity);
-        let sigma_error = ROUNDING_GUARD * dot_scale + 16.0 * f64::from_bits(1);
-        let c = 1.0 - alpha;
-        let linear = c.mul_add(time.abs(), signed_radial_speed);
-        let sigma_upper = signed_radial_speed.abs() + sigma_error;
-        // Twice integrate h'' = -h/rho³ with rho > 1/2. If H is the
-        // maximum of |h|, then H <= |sigma| + |c| |tau| + 4 tau² H.
-        let four_time_squared = 4.0 * relative_time * relative_time;
-        let radial_upper = (sigma_upper + (c.abs() + energy_uncertainty) * relative_time)
-            * (1.0 + ROUNDING_GUARD)
-            / (1.0 - four_time_squared);
-        let direct_error = sigma_error
-            + energy_uncertainty * relative_time
-            + ROUNDING_GUARD * (signed_radial_speed.abs() + (c * time).abs());
-        let linear_error =
-            (direct_error + four_time_squared * radial_upper) * (1.0 + ROUNDING_GUARD);
-        // Preserve the established endpoint check. A possible local
-        // cancellation also needs it when the radius has rounded away.
-        if check_signed_epoch || linear.abs() <= linear_error {
-            // On this interval rho^-3 <= (1 - 3 sqrt(2)/8)^-2 < 5.
-            // Twice integrating |h''| <= 5 H bounds the deviation by (5/2) T² H.
-            let sign_error = (direct_error + (5.0 / 8.0) * four_time_squared * radial_upper)
-                * (1.0 + ROUNDING_GUARD);
-            let sign = if linear.abs() > sign_error {
-                Ok(linear.signum() * time_sign)
-            } else {
-                let scaled = ScaledEnergy::new(position, velocity, mu, length_scale, speed_scale)?;
-                scaled.tiny_apsis_sign(seconds, relative_time, radial_upper)
+    // Estimate the endpoint velocity where its error can reach the limit. Near
+    // escape, an endpoint on the outer half also needs a certified radial sign.
+    let outer_half = alpha * radius >= 1.0;
+    let certify_outer_sign = near_escape
+        && alpha > 0.0
+        && (alpha + energy_uncertainty) * (radius + sample.radius_roundoff) >= 1.0 - ROUNDING_GUARD;
+    let moved_outward = !starts_near_apsis && radius > 1.0;
+    let radius_change_unresolved = (radius - 1.0).abs() <= sample.radius_roundoff;
+    let mut certified_sign = None;
+    let mut refined_radial = None;
+    let mut short_energy = None;
+    let mut short_dot = None;
+    let velocity_resolved = if let Some(phase) = &folded_phase {
+        // Near escape a compensated time always ends close to apoapsis.
+        let radial = equation.resolved_folded_phase(
+            sample,
+            phase,
+            unit_position,
+            scaled_velocity,
+            near_escape,
+        )?;
+        certified_sign = near_escape.then_some(radial * time_sign);
+        true
+    } else if !folded
+        && alpha - 1.0 > energy_uncertainty
+        && (elongated || radius_change_unresolved)
+        && let Some((phase, direction)) = equation.short_arc(
+            time,
+            energy_uncertainty,
+            absolute_dot_scale(unit_position, scaled_velocity),
+            elongated && moved_outward,
+            radius_change_unresolved,
+            || {
+                short_energy =
+                    ScaledEnergy::new(position, velocity, mu, length_scale, speed_scale).ok();
+                short_energy
+                    .as_ref()
+                    .is_some_and(|scaled| scaled.starts_outward(time_sign, &mut short_dot))
+            },
+        )
+    {
+        // Slow arcs need an estimate that scales with their own motion.
+        equation.resolved_folded_phase(sample, &phase, unit_position, scaled_velocity, false)?;
+        if let Some(direction) = direction {
+            // Sum the small radius increment separately. A loose bound
+            // on the whole radius would classify visible growth as lost.
+            let quadratic = (1.0 - alpha) * sample.g2;
+            let increment = signed_radial_speed.mul_add(sample.g1, quadratic);
+            let increment_error = ROUNDING_GUARD
+                * ((signed_radial_speed * sample.g1).abs() + quadratic.abs())
+                + phase.radial_speed_error * sample.g1.abs()
+                + phase.energy_error * sample.g2;
+            let minimum_change = (increment.abs() - increment_error)
+                .max(0.0)
+                .copysign(increment);
+            let scaled = match short_energy.take() {
+                Some(scaled) => scaled,
+                None => ScaledEnergy::new(position, velocity, mu, length_scale, speed_scale)?,
             };
-            let sign = sign.ok();
-            // Keep the established angular fallback where it applies.
-            // A return at or below the starting radius can need the
-            // local certificate for both velocity and direction.
-            if sign.is_some() || !(check_signed_epoch && alpha * radius >= 1.0) {
-                let phase = FoldedPhase {
-                    time,
-                    radial_speed,
-                    energy_error: energy_uncertainty,
-                    phase_error: mean_anomaly(alpha, time)
-                        * (ROUNDING_GUARD + 2.0 * energy_uncertainty / alpha),
-                    radial_speed_error: sigma_error,
-                };
-                let radial = equation.resolved_folded_phase(
-                    sample,
-                    &phase,
-                    unit_position,
-                    scaled_velocity,
-                    sign.is_none(),
-                )?;
-                short_direction = Some(sign.unwrap_or(radial * time_sign));
+            let invisible_growth = 1.0 + minimum_change == 1.0
+                && scaled.short_radius_change_can_round_to_zero(sample, time, &mut short_dot)?;
+            if direction.linear.abs() > direction.uncertainty {
+                certified_sign = invisible_growth.then_some(direction.linear.signum() * time_sign);
+            } else {
+                let radial = scaled
+                    .tiny_apsis_product(
+                        seconds,
+                        direction.time_upper,
+                        direction.radial_upper,
+                        &mut short_dot,
+                    )
+                    .or_else(|_| {
+                        scaled
+                            .apsis_radial_product(seconds, 0.0, true, short_dot.as_ref())
+                            .ok_or(Error::OutOfRange)
+                    });
+                if invisible_growth {
+                    certified_sign = Some(radial?.signum());
+                }
+                if let Ok(radial) = radial {
+                    refined_radial = Some((radial, scaled.length_power, scaled.speed_power));
+                }
             }
         }
-    }
-    let apoapsis_radial = if folded_phase.is_none()
-        && short_direction.is_none()
-        && alpha * radius >= 1.0
-        && (sensitive_ellipse || check_signed_epoch || check_epoch_identity)
-    {
-        let require_radial_direction = !check_epoch_identity || !starts_near_apsis;
+        true
+    } else {
+        false
+    };
+    let certify_general_sign = certify_outer_sign && matches!(precise_apoapsis, Ok(None));
+    let check_outer_velocity = outer_half
+        && (sensitive_ellipse || folded && !starts_near_apsis || elongated && moved_outward);
+    if !velocity_resolved && (certify_general_sign || check_outer_velocity) {
         let mean = mean_anomaly(alpha, elapsed);
         let reduced_mean = mean_anomaly(alpha, time);
         let phase_error = mean * (ROUNDING_GUARD + 2.0 * energy_uncertainty / alpha);
@@ -374,7 +464,7 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
                 (reduced_mean, phase_error),
                 unit_position,
                 scaled_velocity,
-                require_radial_direction,
+                (certify_general_sign, check_outer_velocity),
             )
             .or_else(|_| {
                 let scaled = ScaledEnergy::new(position, velocity, mu, length_scale, speed_scale)?;
@@ -386,33 +476,42 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
                     (reduced_mean, phase_error),
                     unit_position,
                     scaled_velocity,
-                    require_radial_direction,
+                    (certify_general_sign, check_outer_velocity),
                 )
             })?;
-        Some(radial)
-    } else {
-        None
-    };
-
-    let folded_direction = if let Some(phase) = &folded_phase {
-        let require_radial_direction =
-            !starts_near_apsis || (1.0 - alpha).abs() > energy_uncertainty;
-        let radial = equation.resolved_folded_phase(
-            sample,
-            phase,
-            unit_position,
-            scaled_velocity,
-            require_radial_direction,
-        )?;
-        require_radial_direction.then_some(radial * time_sign)
-    } else {
-        None
-    };
-    if check_epoch_identity {
-        return Ok(initial);
+        certified_sign = certify_general_sign.then_some(radial * time_sign);
     }
 
     let precise_apoapsis = precise_apoapsis?;
+    if refined_radial.is_none()
+        && precise_apoapsis
+            .as_ref()
+            .is_none_or(|apsis| apsis.radial_product.is_none())
+        && certified_sign.is_none()
+        && !certify_outer_sign
+        && outer_half
+        && (1.0 - alpha).abs() > energy_uncertainty
+        && equation.radial_cancels(
+            sample,
+            energy_uncertainty,
+            absolute_dot_scale(unit_position, scaled_velocity),
+            elapsed,
+        )
+        && let Some(scaled) = short_energy
+            .or_else(|| ScaledEnergy::new(position, velocity, mu, length_scale, speed_scale).ok())
+    {
+        let parity = f64::from(alpha < 1.0);
+        let half_turns = ((mean_anomaly(alpha, elapsed) / std::f64::consts::PI - parity) * 0.5)
+            .round()
+            .mul_add(2.0, parity);
+        // The optional expansion uses the same binary-scaled input vectors.
+        if let Some(radial) =
+            scaled.apsis_radial_product(seconds, half_turns, false, short_dot.as_ref())
+        {
+            refined_radial = Some((radial, scaled.length_power, scaled.speed_power));
+        }
+    }
+
     let (g1, g2, radial_speed, radius) = if let Some(apoapsis) = &precise_apoapsis {
         let radius = apoapsis
             .radial_speed
@@ -422,7 +521,7 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
         (sample.g1 * time_sign, sample.g2, radial_speed, radius)
     };
 
-    let (position, velocity) = if let Some(incoming) = equation.incoming
+    let (position, mut velocity) = if let Some(incoming) = equation.incoming
         && sample.incoming_decay >= 0.0
     {
         let (position, velocity) =
@@ -442,13 +541,21 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
             (unit_position * (-g1 / radius) + scaled_velocity * velocity_coefficient) * speed_scale;
         (position, velocity)
     };
+    if let Some((radial, length_power, speed_power)) = refined_radial.or_else(|| {
+        precise_apoapsis
+            .as_ref()
+            .and_then(|apsis| apsis.radial_product)
+    }) {
+        velocity = apsis_velocity(position, velocity, radial, length_power, speed_power);
+    }
     if !resolved_orbital_plane(position, velocity) {
         return Err(Error::OutOfRange);
     }
+    // A sign proved for the physical orbit must also be present in the
+    // represented output, including after rounding its Cartesian components.
     if let Some(radial_sign) = precise_apoapsis
-        .map(|apsis| apsis.radial_sign)
-        .or(folded_direction)
-        .or(short_direction)
+        .and_then(|apsis| apsis.radial_sign)
+        .or(certified_sign)
     {
         let position_power =
             binary_scale(position.x.abs().max(position.y.abs()).max(position.z.abs()));
@@ -459,17 +566,6 @@ pub fn propagate(initial: InertialState, mu: f64, seconds: f64) -> Result<Inerti
             divide(velocity, velocity_power),
         ) * radial_sign;
         if signed_dot <= 16.0 * f64::from_bits(1) {
-            return Err(Error::OutOfRange);
-        }
-    }
-    if let Some(radial) = apoapsis_radial {
-        let p = Direction::new(position)
-            .map_err(|_| Error::OutOfRange)?
-            .vector();
-        let v = Direction::new(velocity)
-            .map_err(|_| Error::OutOfRange)?
-            .vector();
-        if p.dot(v) * time_sign * radial.signum() <= ROUNDING_GUARD {
             return Err(Error::OutOfRange);
         }
     }
@@ -515,10 +611,11 @@ fn resolved_local_phase(alpha: f64, elapsed: f64, reduced_time: f64, radius: f64
     }
 }
 
-fn resolved_transit(alpha: f64, elapsed: f64, radius: f64) -> bool {
-    // From energy, the local dimensionless speed is sqrt(2/ρ - α).
+fn resolved_transit(alpha: f64, time_uncertainty: f64, radius: f64) -> bool {
+    // From energy, the local dimensionless speed is sqrt(2/ρ - α). It can
+    // round below zero at the apoapsis of a nearly radial ellipse.
     // Compare times to avoid multiplying a large speed by an uncertainty.
-    let squared_speed = 2.0 / radius - alpha;
+    let squared_speed = (2.0 / radius - alpha).max(0.0);
     let speed = if squared_speed.is_finite() {
         squared_speed.sqrt()
     } else {
@@ -527,7 +624,7 @@ fn resolved_transit(alpha: f64, elapsed: f64, radius: f64) -> bool {
             .hypot(std::f64::consts::SQRT_2 / radius.sqrt())
     };
     let allowed_time_error = (PHASE_RESOLUTION_LIMIT * radius) / speed;
-    ROUNDING_GUARD * elapsed.abs() <= allowed_time_error
+    time_uncertainty <= allowed_time_error
 }
 
 fn resolved_components(raw: Vector3, scaled: Vector3) -> bool {
@@ -934,7 +1031,16 @@ struct ApoapsisPhase {
     g1: f64,
     g2: f64,
     radial_speed: f64,
-    radial_sign: f64,
+    // Present only where the caller needs a certified sign.
+    radial_sign: Option<f64>,
+    radial_product: Option<(f64, f64, f64)>,
+}
+
+struct ShortArcSign {
+    linear: f64,
+    uncertainty: f64,
+    time_upper: f64,
+    radial_upper: f64,
 }
 
 struct FoldedPhase {
@@ -986,6 +1092,23 @@ impl ScaledEnergy {
             squared_speed: squared_norm_with_error(scaled_velocity),
             exact_scaling,
         })
+    }
+
+    fn alpha_may_require_sign(&self) -> bool {
+        if !self.exact_scaling {
+            return true;
+        }
+        // Evaluate α − 2⁻⁸ directly. The error of rounding α itself is too
+        // large to classify some valid orbits on either side of the limit.
+        let (distance, uncertainty) = refined_elliptic_energy(
+            self.position,
+            self.velocity,
+            self.radius,
+            self.squared_speed,
+            self.mu,
+            CERTIFIED_SIGN_ALPHA,
+        );
+        !distance.is_finite() || distance <= uncertainty
     }
 
     // Returns α, its absolute uncertainty and whether the tail is unresolved.
@@ -1048,6 +1171,7 @@ impl ScaledEnergy {
                 (scaled_radius, radius_error),
                 (squared_speed, squared_speed_error),
                 scaled_mu,
+                0.0,
             );
             if refined_alpha.is_finite()
                 && refined_uncertainty < uncertainty
@@ -1084,6 +1208,7 @@ impl ScaledEnergy {
         energy_uncertainty: f64,
         seconds: f64,
         half_turns: f64,
+        certify_sign: bool,
     ) -> Result<Option<ApoapsisPhase>, Error> {
         let r = self.radius.0;
         let mu = self.mu;
@@ -1126,7 +1251,7 @@ impl ScaledEnergy {
             + nonlinear
             + energy_uncertainty * (z.abs() + z_error)
             + ROUNDING_GUARD * (eccentric_term * z.abs() + b.abs());
-        if !radial.is_finite() || radial.abs() <= radial_error {
+        if !radial.is_finite() || certify_sign && radial.abs() <= radial_error {
             return Err(Error::OutOfRange);
         }
 
@@ -1134,7 +1259,14 @@ impl ScaledEnergy {
             g1: time_sign * (z / root),
             g2: (-0.5 * z).mul_add(z, 2.0) / alpha,
             radial_speed: sigma,
-            radial_sign: time_sign * radial.signum(),
+            radial_sign: certify_sign.then_some(time_sign * radial.signum()),
+            radial_product: (!certify_sign && radial.abs() > radial_error).then(|| {
+                (
+                    time_sign * radial / root * (r * mu).sqrt(),
+                    self.length_power,
+                    self.speed_power,
+                )
+            }),
         }))
     }
 
@@ -1180,15 +1312,53 @@ impl ScaledEnergy {
         })
     }
 
-    fn tiny_apsis_sign(
+    fn short_dot<'a>(&self, saved: &'a mut Option<DotExpansion>) -> &'a DotExpansion {
+        saved.get_or_insert_with(|| dot_expansion(self.position, self.velocity))
+    }
+
+    fn starts_outward(&self, time_sign: f64, saved: &mut Option<DotExpansion>) -> bool {
+        let (dot, low) = self.short_dot(saved).pair();
+        // The FMA expansion retains the product residuals, up to gradual
+        // underflow. Bound the low part by its magnitude before signing.
+        self.exact_scaling && dot * time_sign > low.abs() + 16.0 * f64::from_bits(1)
+    }
+
+    fn short_radius_change_can_round_to_zero(
+        &self,
+        sample: Sample,
+        time: f64,
+        saved: &mut Option<DotExpansion>,
+    ) -> Result<bool, Error> {
+        let (alpha, alpha_error, _) = self.compensated_alpha(time, true)?;
+        let scale = (self.radius.0 * self.mu).sqrt();
+        let radial = self.short_dot(saved).sum() / scale * time.signum();
+        let linear = radial * sample.g1;
+        let quadratic = (1.0 - alpha) * sample.g2;
+        let increment = radial.mul_add(sample.g1, quadratic);
+        let dot = absolute_dot_scale(self.position, self.velocity);
+        let radial_error = ROUNDING_GUARD * radial.abs()
+            + COMPENSATED_ENERGY_ROUNDOFF * dot / scale
+            + 16.0 * f64::from_bits(1);
+        // The short universal functions have bounded relative variation on
+        // this outer arc. The allowance for the sampled anomaly also covers
+        // the input clock, the unrefined coefficients and the root residual.
+        let error = 4.0 * ROUNDING_GUARD * (linear.abs() + quadratic.abs())
+            + radial_error * sample.g1.abs()
+            + alpha_error * sample.g2;
+        let minimum_change = (increment.abs() - error).max(0.0).copysign(increment);
+        Ok(1.0 + minimum_change == 1.0)
+    }
+
+    fn tiny_apsis_product(
         &self,
         seconds: f64,
         time_upper: f64,
         radial_upper: f64,
+        saved: &mut Option<DotExpansion>,
     ) -> Result<f64, Error> {
         let t = self.binary_elapsed(seconds)?.copysign(seconds);
         let r = self.radius.0;
-        let h = dot_pair(self.position, self.velocity);
+        let h = self.short_dot(saved).pair();
         let (u, du) = pair_mul(self.radius, h);
         let (rw, drw) = pair_mul(self.radius, self.squared_speed);
         let (w, dw) = sum_with_error(rw, -self.mu);
@@ -1202,11 +1372,12 @@ impl ScaledEnergy {
         let value = expansion_sum([u, du, v, dv, correction]);
         let scale = r * (self.mu * r).sqrt();
         let fourth_order = 107.0 * scale * radial_upper * time_upper.powi(4);
-        // The high/low norm estimates and omitted low products leave
-        // second-order errors. The cubic operations only need their
-        // usual relative allowance.
-        let product_scale =
-            r * absolute_dot_scale(self.position, self.velocity) + (rw.abs() + self.mu) * t.abs();
+        // The dot expansion has already resolved cancellation of its three
+        // products. Its nonoverlapping low parts cost second-order error in
+        // the retained dot, and FMA underflow is covered by the absolute
+        // allowance. The norm and omitted pair products also leave
+        // second-order errors, and the cubic uses a relative allowance.
+        let product_scale = r * (h.0.abs() + h.1.abs()) + (rw.abs() + self.mu) * t.abs();
         let correction_scale = tau_squared * (0.5 * u.abs() + (cross.abs() + v.abs()) / 6.0);
         let roundoff = 1024.0 * f64::EPSILON * f64::EPSILON * product_scale
             + ROUNDING_GUARD * correction_scale
@@ -1214,7 +1385,200 @@ impl ScaledEnergy {
         if !value.is_finite() || value.abs() <= (fourth_order + roundoff) * (1.0 + ROUNDING_GUARD) {
             return Err(Error::OutOfRange);
         }
-        Ok(value.signum())
+        let radial = value / r;
+        if radial == 0.0 {
+            return Err(Error::OutOfRange);
+        }
+        Ok(radial)
+    }
+
+    fn apsis_radial_product(
+        &self,
+        seconds: f64,
+        half_turns: f64,
+        protect_short_sign: bool,
+        short_dot: Option<&DotExpansion>,
+    ) -> Option<f64> {
+        let t = self.binary_elapsed(seconds).ok()?;
+        let mu = (self.mu, 0.0);
+        let radius = self.radius;
+        let rw = pair_mul(radius, self.squared_speed);
+        let energy = pair_add((2.0 * mu.0, 0.0), (-rw.0, -rw.1));
+        let alpha = pair_div(energy, mu);
+        let outer = alpha.0 > 1.0;
+        let c = if protect_short_sign && outer {
+            // Carry the direct residual α − 1 through B/C. Forming it
+            // from rounded α can erase the side of a nearly circular apex.
+            let terms = elliptic_energy_terms(
+                self.position,
+                self.velocity,
+                radius,
+                self.squared_speed,
+                self.mu,
+                1.0,
+            );
+            let (parts, len) = expansion(terms);
+            let &high = parts[..len].last()?;
+            pair_div((high, parts[..len - 1].iter().sum()), mu)
+        } else if outer {
+            pair_add(alpha, (-1.0, 0.0))
+        } else {
+            pair_add((1.0, 0.0), (-alpha.0, -alpha.1))
+        };
+        let c_lower = c.0 - c.1.abs();
+        if !(c_lower > 0.0
+            && alpha.0 > 0.0
+            && alpha.0 <= 2.0
+            && (0.0..=2.0 * MAX_PERIODS + 1.0).contains(&half_turns)
+            && half_turns % 2.0 == f64::from(!outer))
+        {
+            return None;
+        }
+        let h = short_dot.map_or_else(
+            || dot_pair(self.position, self.velocity),
+            DotExpansion::pair,
+        );
+        let scale = pair_sqrt(pair_mul(mu, radius));
+        let b = pair_div(pair_mul(h, pair_sqrt(alpha)), scale);
+        let b = (b.0 * seconds.signum(), b.1 * seconds.signum());
+        let reciprocal = b.0.abs() > c.0;
+        let argument = if reciprocal {
+            pair_div(c, b)
+        } else {
+            pair_div(b, c)
+        };
+        // atan(B/C) is the anomaly gap from the start to its nearest apsis,
+        // with opposite signs for inner and outer starts. Use the reciprocal
+        // for large arguments, where the complementary angle is small.
+        let argument_upper = (argument.0.abs() + argument.1.abs()) * (1.0 + ROUNDING_GUARD);
+        if !(argument_upper <= 2.0 && (half_turns != 0.0 || argument.0 > 0.0)) {
+            return None;
+        }
+        const PI: (f64, f64) = (std::f64::consts::PI, 1.224_646_799_147_353_2e-16);
+        let angle_sign = if outer { -1.0 } else { 1.0 };
+        let mean = pair_div(
+            pair_mul(
+                pair_mul((t, 0.0), energy),
+                pair_sqrt(pair_div(energy, radius)),
+            ),
+            pair_mul(radius, mu),
+        );
+        let center = pair_mul(PI, (half_turns, 0.0));
+        let angle_upper = if reciprocal {
+            0.5 * PI.0
+        } else {
+            argument_upper
+        };
+        let abs_dot = if protect_short_sign {
+            h.0.abs() + h.1.abs()
+        } else {
+            absolute_dot_scale(self.position, self.velocity)
+        };
+        let angular_divisor = if reciprocal {
+            b.0.abs() - b.1.abs()
+        } else {
+            c_lower
+        };
+        // A short signed arc uses the third-order residual bound on C.
+        // Propagate it through B/C separately from the other paired terms.
+        // For the reciprocal C/B the same C error enters only its numerator.
+        let epsilon = f64::EPSILON;
+        let second_order = 32_768.0 * epsilon * epsilon;
+        let angular_error = if protect_short_sign {
+            let c_error = REFINED_ENERGY_ABSOLUTE_ERROR + second_order * c.0.abs();
+            let b_error = second_order * (b.0.abs() + abs_dot / scale.0);
+            if reciprocal {
+                (c_error + argument_upper * b_error) / angular_divisor
+            } else {
+                (b_error + argument_upper * c_error) / angular_divisor
+            }
+        } else {
+            second_order * (argument_upper + abs_dot / scale.0) / angular_divisor
+        };
+        let roundoff = second_order
+            * (mean.0.abs() / alpha.0 + center.0.abs() + angle_upper + b.0.abs())
+            + angular_error
+            + 256.0 * f64::from_bits(1);
+        // Integrate 1−x² ≤ 1/(1+x²) ≤ 1 to enclose atan before
+        // evaluating the series. Near-circular steps seldom enter its
+        // narrow centered interval, even if the rough radial dot is small.
+        let argument_lower = (argument.0.abs() - argument.1.abs()).max(0.0);
+        let atan_lower = (argument_lower - argument_upper.powi(3) / 3.0).max(0.0);
+        let (offset, direction) = if reciprocal {
+            (
+                angle_sign * b.0.signum() * (0.5 * PI.0),
+                -angle_sign * argument.0.signum(),
+            )
+        } else {
+            (0.0, angle_sign * argument.0.signum())
+        };
+        let clock_offset = mean.0 - center.0 - b.0 + offset;
+        let (first, last) = (
+            direction.mul_add(atan_lower, clock_offset),
+            direction.mul_add(argument_upper, clock_offset),
+        );
+        let interval_margin = 2.0_f64.powi(-24)
+            + roundoff
+            + mean.1.abs()
+            + center.1.abs()
+            + b.1.abs()
+            + ROUNDING_GUARD * (mean.0.abs() + center.0.abs() + b.0.abs() + angle_upper);
+        if first.min(last) > interval_margin || first.max(last) < -interval_margin {
+            return None;
+        }
+        let (angle, tail) = if !reciprocal && argument.0 == 0.0 && argument.1 == 0.0 {
+            ((0.0, 0.0), 0.0)
+        } else {
+            // Halve the argument twice before the 20-term alternating series.
+            // atan(x) = 2 atan(x / (1 + sqrt(1 + x²))) with the same sign as x.
+            let mut reduced_argument = argument;
+            for _ in 0..2 {
+                let square = pair_mul(reduced_argument, reduced_argument);
+                let divisor = pair_add((1.0, 0.0), pair_sqrt(pair_add((1.0, 0.0), square)));
+                reduced_argument = pair_div(reduced_argument, divisor);
+            }
+            let square = pair_mul(reduced_argument, reduced_argument);
+            let mut polynomial = (0.0, 0.0);
+            for k in (0..20).rev() {
+                let coefficient = pair_div((1.0, 0.0), (f64::from(2 * k + 1), 0.0));
+                polynomial = pair_add(coefficient, pair_mul(polynomial, (-square.0, -square.1)));
+            }
+            let (high, low) = pair_mul(reduced_argument, polynomial);
+            let angle = if reciprocal {
+                let half_sign = 0.5 * b.0.signum();
+                pair_add(pair_mul(PI, (half_sign, 0.0)), (-4.0 * high, -4.0 * low))
+            } else {
+                (4.0 * high, 4.0 * low)
+            };
+            let reduced_upper =
+                (reduced_argument.0.abs() + reduced_argument.1.abs()) * (1.0 + ROUNDING_GUARD);
+            let tail = 4.0 * reduced_upper.powi(41) / 41.0;
+            (angle, tail)
+        };
+        let gap = expansion_sum([
+            mean.0,
+            mean.1,
+            -center.0,
+            -center.1,
+            -b.0,
+            -b.1,
+            angle_sign * angle.0,
+            angle_sign * angle.1,
+        ]);
+        if !(gap.abs() > (roundoff + tail) * (1.0 + ROUNDING_GUARD)
+            && gap.abs() <= 2.0_f64.powi(-24))
+        {
+            return None;
+        }
+        // ΔM = u + e sin(u) at E = π + u. For the certified small offset,
+        // |u| <= |ΔM| and the omitted term in -e sin(u) is at most
+        // e |ΔM|³ / (6(1 + e)). Its sign is always opposite ΔM.
+        let eccentricity = c.0.hypot(b.0);
+        let radial = -seconds.signum()
+            * (scale.0 / alpha.0.sqrt())
+            * (eccentricity / (1.0 + eccentricity))
+            * gap;
+        radial.is_normal().then_some(radial)
     }
 
     fn binary_elapsed(&self, seconds: f64) -> Result<f64, Error> {
@@ -1301,32 +1665,139 @@ fn pair_mul((a, da): (f64, f64), (b, db): (f64, f64)) -> (f64, f64) {
     (high, da.mul_add(b, a.mul_add(db, a.mul_add(b, -high))))
 }
 
-fn dot_expansion(a: Vector3, b: Vector3) -> ([f64; 6], usize) {
+fn pair_add((a, da): (f64, f64), (b, db): (f64, f64)) -> (f64, f64) {
+    let (high, low) = sum_with_error(a, b);
+    sum_with_error(high, low + (da + db))
+}
+
+fn pair_div((a, da): (f64, f64), (b, db): (f64, f64)) -> (f64, f64) {
+    let high = a / b;
+    let low = (-high).mul_add(db, (-high).mul_add(b, a) + da) / b;
+    sum_with_error(high, low)
+}
+
+fn pair_sqrt((a, da): (f64, f64)) -> (f64, f64) {
+    let high = a.sqrt();
+    let low = (high.mul_add(-high, a) + da) / (2.0 * high);
+    sum_with_error(high, low)
+}
+
+struct DotExpansion {
+    parts: [f64; 6],
+    len: usize,
+}
+
+impl DotExpansion {
+    fn pair(&self) -> (f64, f64) {
+        let parts = &self.parts[..self.len];
+        match parts.split_last() {
+            Some((&high, low)) => (high, low.iter().sum()),
+            None => (0.0, 0.0),
+        }
+    }
+
+    fn sum(&self) -> f64 {
+        self.parts[..self.len].iter().sum()
+    }
+}
+
+fn dot_expansion(a: Vector3, b: Vector3) -> DotExpansion {
     let x = a.x * b.x;
     let y = a.y * b.y;
     let z = a.z * b.z;
-    expansion([
+    let (parts, len) = expansion([
         x,
         a.x.mul_add(b.x, -x),
         y,
         a.y.mul_add(b.y, -y),
         z,
         a.z.mul_add(b.z, -z),
-    ])
+    ]);
+    DotExpansion { parts, len }
 }
 
 fn dot_pair(a: Vector3, b: Vector3) -> (f64, f64) {
-    let (parts, len) = dot_expansion(a, b);
-    if len == 0 {
-        (0.0, 0.0)
-    } else {
-        (parts[len - 1], parts[..len - 1].iter().sum())
-    }
+    dot_expansion(a, b).pair()
 }
 
 fn compensated_dot(a: Vector3, b: Vector3) -> f64 {
-    let (parts, len) = dot_expansion(a, b);
-    parts[..len].iter().sum()
+    dot_expansion(a, b).sum()
+}
+
+// Correct the cancellation along the represented radius, leaving the
+// angular momentum unchanged before rounding. If rounding hides the known
+// sign, recover the remaining component from the radial dot directly.
+fn apsis_velocity(
+    position: Vector3,
+    velocity: Vector3,
+    radial: f64,
+    length_power: f64,
+    speed_power: f64,
+) -> Vector3 {
+    let p = divide(position, length_power);
+    let v = divide(velocity, speed_power);
+    let (dot, dot_error) = dot_pair(p, v);
+    let radial_delta = expansion_sum([radial, -dot, -dot_error]) / p.dot(p);
+    let speed = v.norm();
+    let correction_bound = (ROUNDING_GUARD * speed.max(1.0)).min(1e-8 * speed);
+    let position_norm = p.norm();
+    let change = radial_delta.abs() * position_norm;
+    if !change.is_finite() || !correction_bound.is_finite() || change > correction_bound {
+        return velocity;
+    }
+    let mut refined = Vector3::new(
+        p.x.mul_add(radial_delta, v.x),
+        p.y.mul_add(radial_delta, v.y),
+        p.z.mul_add(radial_delta, v.z),
+    );
+    let radial_sign = radial.signum();
+    let needs_replacement = compensated_dot(p, refined) * radial_sign <= 0.0;
+    if needs_replacement {
+        // The largest component of p conditions the division. Apply at most
+        // one step of directed rounding to the dependent velocity component.
+        let position_components = [p.x, p.y, p.z];
+        let axis = if p.x.abs() >= p.y.abs().max(p.z.abs()) {
+            0
+        } else if p.y.abs() >= p.z.abs() {
+            1
+        } else {
+            2
+        };
+        let mut components = [refined.x, refined.y, refined.z];
+        components[axis] = 0.0;
+        let (other, other_error) =
+            dot_pair(p, Vector3::new(components[0], components[1], components[2]));
+        let numerator = pair_add((radial, 0.0), (-other, -other_error));
+        let replacement = pair_div(numerator, (position_components[axis], 0.0)).0;
+        let (product, product_error) =
+            pair_mul((replacement, 0.0), (position_components[axis], 0.0));
+        let rounded_dot = expansion_sum([product, product_error, other, other_error]);
+        components[axis] = if rounded_dot * radial_sign > 0.0 {
+            replacement
+        } else if position_components[axis] * radial_sign > 0.0 {
+            replacement.next_up()
+        } else {
+            replacement.next_down()
+        };
+        refined = Vector3::new(components[0], components[1], components[2]);
+    }
+    // The change in angular momentum is at most component rounding of the
+    // corrected vector. This guard also catches a poorly scaled correction.
+    let momentum_change = (p.cross(refined) - p.cross(v)).norm();
+    if (refined - v).norm() > correction_bound
+        || momentum_change > 8.0 * f64::EPSILON * position_norm * speed
+        || (needs_replacement
+            && (dot + dot_error) * radial_sign > 0.0
+            && compensated_dot(p, refined) * radial_sign <= 0.0)
+    {
+        return velocity;
+    }
+    let rescaled = refined * speed_power;
+    if rescaled.is_finite() {
+        rescaled
+    } else {
+        velocity
+    }
 }
 
 fn absolute_dot_scale(a: Vector3, b: Vector3) -> f64 {
@@ -1354,13 +1825,44 @@ fn squared_norm_remainder(value: Vector3, target: f64, target_error: f64) -> f64
     ])
 }
 
+// In the near-escape range, binary scaling keeps R and W near [1, 2]
+// and [1, 8] with RW/mu < 3. The first corrections are bounded by 6
+// epsilon times R or W and the remainders by 64 epsilon² times R or W.
+// Dividing the squared remainder by 2R omits a factor differing from
+// one by at most 7 epsilon. The other omitted products each contain
+// at least one first correction and one remainder. The absolute bound
+// covers these and the rounded small products, plus subnormal residuals.
+const REFINED_ENERGY_ABSOLUTE_ERROR: f64 =
+    16_384.0 * f64::EPSILON * f64::EPSILON * f64::EPSILON + 256.0 * f64::from_bits(1);
+
 fn refined_elliptic_energy(
+    position: Vector3,
+    velocity: Vector3,
+    radius: (f64, f64),
+    squared_speed: (f64, f64),
+    mu: f64,
+    offset: f64,
+) -> (f64, f64) {
+    let distance = expansion_sum(elliptic_energy_terms(
+        position,
+        velocity,
+        radius,
+        squared_speed,
+        mu,
+        offset,
+    )) / mu;
+    let uncertainty = 4.0 * f64::EPSILON * distance.abs() + REFINED_ENERGY_ABSOLUTE_ERROR;
+    (distance, uncertainty)
+}
+
+fn elliptic_energy_terms(
     position: Vector3,
     velocity: Vector3,
     (radius, radius_error): (f64, f64),
     (speed_squared, speed_error): (f64, f64),
     mu: f64,
-) -> (f64, f64) {
+    offset: f64,
+) -> [f64; 11] {
     fn product(a: f64, b: f64) -> (f64, f64) {
         let high = a * b;
         (high, a.mul_add(b, -high))
@@ -1379,8 +1881,11 @@ fn refined_elliptic_energy(
     let (rw, rw_low) = product(radius, speed_squared);
     let (rv, rv_low) = product(radius, speed_error);
     let (tw, tw_low) = product(radius_error, speed_squared);
-    let alpha = expansion_sum([
-        2.0 * mu,
+    // Include the exact low product of (2 − offset)μ in the sum.
+    let (target, target_low) = product(2.0 - offset, mu);
+    [
+        target,
+        target_low,
         -rw,
         -rw_low,
         -rv,
@@ -1390,21 +1895,7 @@ fn refined_elliptic_energy(
         -radius_error * speed_error,
         -radius * speed_remainder,
         -speed_squared * radius_remainder,
-    ]) / mu;
-
-    // In the near-escape range, binary scaling keeps R and W near [1, 2]
-    // and [1, 8] with RW/mu < 3. The first corrections are bounded by 6
-    // epsilon times R or W and the remainders by 64 epsilon² times R or W.
-    // Dividing the squared remainder by 2R omits a factor differing from
-    // one by at most 7 epsilon. The other omitted products each contain
-    // at least one first correction and one remainder. The absolute bound
-    // covers these and the rounded small products, plus subnormal residuals.
-    // The relative term covers the final expansion estimate and division.
-    let epsilon = f64::EPSILON;
-    let uncertainty = 4.0 * epsilon * alpha.abs()
-        + 16_384.0 * epsilon * epsilon * epsilon
-        + 256.0 * f64::from_bits(1);
-    (alpha, uncertainty)
+    ]
 }
 
 fn refined_energy_bound(
@@ -1573,7 +2064,7 @@ impl Equation<'_> {
         (reduced_mean, phase_error): (f64, f64),
         position: Vector3,
         velocity: Vector3,
-        require_radial_direction: bool,
+        (certify_sign, check_velocity): (bool, bool),
     ) -> Result<f64, Error> {
         let alpha = self.alpha;
         let root = self.anomaly_scale;
@@ -1619,12 +2110,87 @@ impl Equation<'_> {
         let vector_error = ((1.0 + ROUNDING_GUARD) * residual) / (d_lower * d_lower)
             + (reconstruction_error + 2.0 * root * relative) / d
             + speed * (relative + ROUNDING_GUARD + d_error / d_lower);
-        if (require_radial_direction && radial.abs() <= radial_error)
-            || vector_error > (1e-8 / (1.0 + 1e-8)) * speed_lower
+        if (certify_sign && radial.abs() <= radial_error)
+            || (check_velocity && vector_error > (1e-8 / (1.0 + 1e-8)) * speed_lower)
         {
             return Err(Error::OutOfRange);
         }
         Ok(radial)
+    }
+
+    fn radial_cancels(
+        &self,
+        sample: Sample,
+        energy_error: f64,
+        dot_scale: f64,
+        elapsed: f64,
+    ) -> bool {
+        let drift = (1.0 - self.alpha) * sample.g1;
+        let cosine = (-self.alpha).mul_add(sample.g2, 1.0);
+        let radial = self.radial_speed.mul_add(cosine, drift);
+        let phase_error =
+            mean_anomaly(self.alpha, elapsed) * (ROUNDING_GUARD + 2.0 * energy_error / self.alpha);
+        let error = ROUNDING_GUARD * (drift.abs() + self.radial_speed.abs() + dot_scale)
+            + energy_error * sample.g1.abs()
+            + phase_error / self.anomaly_scale
+            + 16.0 * f64::from_bits(1);
+        radial.abs() <= error
+    }
+
+    // An unreduced short arc uses a phase error that scales with its duration.
+    // Resolved outward motion can turn while the change in radius is still
+    // below rounding. A short arc with cancellation also needs a velocity bound.
+    fn short_arc(
+        &self,
+        time: f64,
+        energy_error: f64,
+        dot_scale: f64,
+        check_outward_velocity: bool,
+        radius_change_unresolved: bool,
+        refine_outward: impl FnOnce() -> bool,
+    ) -> Option<(FoldedPhase, Option<ShortArcSign>)> {
+        let relative_time = time.abs() * (1.0 + ROUNDING_GUARD);
+        if relative_time > 0.25 {
+            return None;
+        }
+        let alpha = self.alpha;
+        let sigma = self.radial_speed;
+        let sigma_error = ROUNDING_GUARD * dot_scale + 16.0 * f64::from_bits(1);
+        let c = 1.0 - alpha;
+        let linear = c.mul_add(time.abs(), sigma);
+        // Twice integrate h'' = -h/rho³ with rho > 1/2. If H is the
+        // maximum of |h|, then H <= |sigma| + |c| |tau| + 4 tau² H.
+        let four_time_squared = 4.0 * relative_time * relative_time;
+        let radial_upper = (sigma.abs() + sigma_error + (c.abs() + energy_error) * relative_time)
+            * (1.0 + ROUNDING_GUARD)
+            / (1.0 - four_time_squared);
+        let direct_error = sigma_error
+            + energy_error * relative_time
+            + ROUNDING_GUARD * (sigma.abs() + (c * time).abs());
+        let linear_error =
+            (direct_error + four_time_squared * radial_upper) * (1.0 + ROUNDING_GUARD);
+        let check_direction = radius_change_unresolved
+            && (sigma > sigma_error || sigma >= -sigma_error && refine_outward());
+        if !(check_direction || check_outward_velocity || linear.abs() <= linear_error) {
+            return None;
+        }
+        let phase = FoldedPhase {
+            time,
+            radial_speed: sigma,
+            energy_error,
+            phase_error: mean_anomaly(alpha, time) * (ROUNDING_GUARD + 2.0 * energy_error / alpha),
+            radial_speed_error: sigma_error,
+        };
+        let direction = check_direction.then_some(ShortArcSign {
+            linear,
+            // On this interval rho^-3 < 5. Integrating |h''| <= 5 H
+            // twice bounds the deviation by (5/2) T² H.
+            uncertainty: (direct_error + (5.0 / 8.0) * four_time_squared * radial_upper)
+                * (1.0 + ROUNDING_GUARD),
+            time_upper: relative_time,
+            radial_upper,
+        });
+        Some((phase, direction))
     }
 
     fn resolved_folded_phase(
@@ -1633,7 +2199,7 @@ impl Equation<'_> {
         phase: &FoldedPhase,
         position: Vector3,
         velocity: Vector3,
-        require_radial_direction: bool,
+        certify_sign: bool,
     ) -> Result<f64, Error> {
         let alpha = self.alpha;
         let root = self.anomaly_scale;
@@ -1676,7 +2242,7 @@ impl Equation<'_> {
             + (reconstruction_error + (2.0 * root * relative + b_error / root * sine.abs()) * v)
                 / d
             + speed * (relative + ROUNDING_GUARD + d_error / d_lower);
-        if (require_radial_direction && radial.abs() <= radial_error)
+        if (certify_sign && radial.abs() <= radial_error)
             || vector_error > (1e-8 / (1.0 + 1e-8)) * speed_lower
         {
             return Err(Error::OutOfRange);
@@ -1879,18 +2445,42 @@ impl Equation<'_> {
         if left.residual > 0.0 || right.residual < 0.0 {
             return Err(Error::NoConvergence);
         }
-        let best = if left.residual.abs() < right.residual.abs() {
-            left
-        } else {
-            right
-        };
+        let (x, best) = closer_to_root((lower, left), (upper, right));
         if best.radius > best.radius_roundoff && best.residual_within_tolerance(time) {
             return Ok(best);
         }
         if self.alpha < 0.0 && self.anomaly_scale * lower > 2.0 {
             return self.refine_hyperbolic::<GROUPED>(lower, upper, time, remaining);
         }
-        Err(Error::NoConvergence)
+        self.rounding_limited_root(x, best, time)
+    }
+
+    // Judges the better end of a bracket that rounding does not let shrink.
+    // On a slow arc through periapsis the terms of the time equation can be
+    // more than 20 times larger than their sum. Their rounding then exceeds
+    // the root tolerance even at the best representable anomaly. With opposite
+    // signs at adjacent anomalies one residual is within this rounding plus
+    // half a step of the equation. That step reaches 0.85ε of the summed
+    // magnitudes at kx = 2, so the total stays below 6.85ε and passes at 8ε.
+    // Grouping the terms can raise their sum by up to 19% there. The rounding
+    // of that form still counts to less than 6ε of the ungrouped sum.
+    fn rounding_limited_root(&self, x: f64, sample: Sample, time: f64) -> Result<Sample, Error> {
+        let linear = if self.alpha > 0.0 { x } else { sample.g1 };
+        let quadratic = self.radial_speed * sample.g2;
+        let cubic = sample.residual - quadratic - (linear - time);
+        let magnitude = time + linear + quadratic.abs() + cubic.abs();
+        if !sample.residual_within_tolerance(magnitude) {
+            return Err(Error::NoConvergence);
+        }
+        // The equation yields the elapsed time at this anomaly, so the state
+        // is exact for a time within this distance of the requested one.
+        let time_error = sample.residual.abs() + TIME_EQUATION_ROUNDOFF * magnitude;
+        if sample.radius <= sample.radius_roundoff
+            || !resolved_transit(self.alpha, time_error, sample.radius)
+        {
+            return Err(Error::OutOfRange);
+        }
+        Ok(sample)
     }
 
     fn evaluate_expm1<const GROUPED: bool>(&self, z: f64, time: f64) -> Option<(f64, Sample)> {
@@ -1917,7 +2507,7 @@ impl Equation<'_> {
         // A single anomaly ulp at a large angle can span several values of
         // the time residual. Re-establish the bracket in expm1(kx), charging
         // both transformed endpoint probes to the remaining root budget.
-        let remaining = remaining.checked_sub(2).ok_or(Error::NoConvergence)?;
+        let mut remaining = remaining.checked_sub(2).ok_or(Error::NoConvergence)?;
         let k = self.anomaly_scale;
         let mut lower = (k * lower).exp_m1();
         let mut upper = (k * upper).exp_m1();
@@ -1928,17 +2518,20 @@ impl Equation<'_> {
                 return Ok(sample);
             }
         }
-        let (Some((_, left)), Some((_, right))) = (left, right) else {
+        let (Some(mut left), Some(mut right)) = (left, right) else {
             return Err(Error::NoConvergence);
         };
-        if left.residual > 0.0 || right.residual < 0.0 {
-            return Err(Error::NoConvergence);
-        }
-        for _ in 0..remaining {
+        loop {
+            // Rounding of the changed variable could close the bracket or leave
+            // both ends on one side of the root. No public input is known to
+            // get here. As a defense the closer end then faces the same bound.
             let middle = lower + 0.5 * (upper - lower);
-            if middle <= lower || middle >= upper {
-                break;
+            let closed = middle <= lower || middle >= upper;
+            if closed || left.1.residual > 0.0 || right.1.residual < 0.0 {
+                let (x, best) = closer_to_root(left, right);
+                return self.rounding_limited_root(x, best, time);
             }
+            remaining = remaining.checked_sub(1).ok_or(Error::NoConvergence)?;
             let (x, sample) = self
                 .evaluate_expm1::<GROUPED>(middle, time)
                 .ok_or(Error::NoConvergence)?;
@@ -1947,11 +2540,21 @@ impl Equation<'_> {
             }
             if sample.residual < 0.0 {
                 lower = middle;
+                left = (x, sample);
             } else {
                 upper = middle;
+                right = (x, sample);
             }
         }
-        Err(Error::NoConvergence)
+    }
+}
+
+// The end of a bracket whose anomaly leaves the smaller time residual.
+fn closer_to_root(left: (f64, Sample), right: (f64, Sample)) -> (f64, Sample) {
+    if left.1.residual.abs() < right.1.residual.abs() {
+        left
+    } else {
+        right
     }
 }
 
@@ -2061,6 +2664,186 @@ mod tests {
         assert_eq!(alpha, 0.0);
         assert!(uncertainty >= f64::from_bits(1));
         assert!(!unresolved_energy(alpha, uncertainty, 1e35));
+    }
+
+    use super::{Equation, Error, Sample, resolved_transit};
+    use super::{MAX_BRACKET_DOUBLINGS, MAX_ROOT_STEPS, SERIES_TERMS};
+
+    // Unit radius and μ, solved forward in time without the grouped form.
+    fn equation(radial: f64, transverse: f64) -> Equation<'static> {
+        let alpha = 2.0 - radial * radial - transverse * transverse;
+        Equation {
+            alpha,
+            anomaly_scale: alpha.abs().sqrt(),
+            radial_speed: radial,
+            incoming: None,
+        }
+    }
+
+    fn sample(equation: &Equation, x: f64, time: f64) -> Sample {
+        equation.evaluate::<false>(x, time).unwrap()
+    }
+
+    // A slow flyby whose time equation cancels about 20-fold at this anomaly.
+    fn cancelling() -> (Equation<'static>, f64, f64, f64) {
+        let equation = equation(-1.571_619_880_485_105, 0.147_364_606_376_879_48);
+        let x = 2.51;
+        let at_zero = sample(&equation, x, 0.0);
+        let time = at_zero.residual;
+        let quadratic = (equation.radial_speed * at_zero.g2).abs();
+        let magnitude = time + at_zero.g1 + quadratic + (time - at_zero.g1 + quadratic).abs();
+        assert!(magnitude > 18.0 * time);
+        (equation, x, time, magnitude)
+    }
+
+    #[test]
+    fn a_closed_bracket_is_accepted_only_within_the_rounding_of_its_terms() {
+        let (equation, x, time, magnitude) = cancelling();
+        let documented_allowance = 8.0 * f64::EPSILON * magnitude;
+        for sign in [1.0, -1.0] {
+            // Above the tolerance relative to the time alone, and below the
+            // tolerance relative to the terms that were summed.
+            let near = time + sign * 0.7 * documented_allowance;
+            let root = sample(&equation, x, near);
+            assert!(!root.residual_within_tolerance(near));
+            let accepted = equation.rounding_limited_root(x, root, near).unwrap();
+            assert_eq!((accepted.g1, accepted.g2), (root.g1, root.g2));
+
+            let far = time + sign * 1.5 * documented_allowance;
+            let outcome = equation.rounding_limited_root(x, sample(&equation, x, far), far);
+            assert_eq!(outcome.err(), Some(Error::NoConvergence));
+        }
+    }
+
+    #[test]
+    fn an_accepted_time_error_must_resolve_the_local_motion() {
+        // Both plunges end at their periapsis, at about half the squared
+        // transverse speed. The same time error is resolved at a radius near
+        // 1e-3 and exceeds 1e-7 of the crossing time near 1e-6.
+        for (transverse, expected) in [(4e-2, None), (1.5e-3, Some(Error::OutOfRange))] {
+            let equation = equation(-1.9, transverse);
+            let k = equation.anomaly_scale;
+            let x = (-equation.radial_speed * k / (1.0 - equation.alpha)).atanh() / k;
+            let time = sample(&equation, x, 0.0).residual;
+            let root = sample(&equation, x, time);
+            assert!(root.radius > root.radius_roundoff);
+            assert!(root.radius < transverse * transverse);
+            assert_eq!(
+                equation.rounding_limited_root(x, root, time).err(),
+                expected,
+                "radius {}",
+                root.radius
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_bracket_returns_the_end_with_the_smaller_residual() {
+        // Rounding makes the time equation uneven between neighbours here.
+        // Each closed bracket with a sign change must return its better end,
+        // although the other one often meets the same bound.
+        let (equation, start, _, _) = cancelling();
+        let (mut lower, mut chosen) = (start, [0; 2]);
+        for _ in 0..400 {
+            let upper = lower.next_up();
+            let time = sample(&equation, lower, 0.0).residual;
+            for time in [time.next_up(), time * (1.0 + 4.0 * f64::EPSILON)] {
+                let (left, right) = (
+                    sample(&equation, lower, time),
+                    sample(&equation, upper, time),
+                );
+                let (below, above) = (left.residual.abs(), right.residual.abs());
+                if left.residual > 0.0 || right.residual < 0.0 || below == above {
+                    continue;
+                }
+                let root = equation
+                    .finish_bracket::<false>(lower, upper, time, MAX_ROOT_STEPS)
+                    .unwrap();
+                assert_eq!(root.residual.abs(), below.min(above));
+                chosen[usize::from(above < below)] += 1;
+            }
+            lower = upper;
+        }
+        assert!(chosen[0] > 20 && chosen[1] > 20, "{chosen:?}");
+    }
+
+    #[test]
+    fn a_vanishing_speed_never_limits_the_crossing_time() {
+        // At the apoapsis of a nearly radial ellipse 2/ρ - α can round below
+        // zero. The crossing time is then unbounded, not undefined.
+        let alpha = 0.7;
+        let apoapsis = (2.0_f64 / alpha).next_up().next_up();
+        assert!(2.0 / apoapsis - alpha < 0.0);
+        assert!(resolved_transit(alpha, 1.0, apoapsis));
+        assert!(!resolved_transit(alpha, 1.0, 0.5 * apoapsis));
+    }
+
+    #[test]
+    fn an_open_or_one_sided_bracket_never_yields_a_root() {
+        let (equation, x, time, _) = cancelling();
+        for (lower, upper) in [
+            // Straddles the root and is far too wide.
+            (x * (1.0 - 1e-9), x * (1.0 + 1e-9)),
+            // Adjacent anomalies on one side of it.
+            ((x * 0.99), (x * 0.99).next_up()),
+            ((x * 1.01), (x * 1.01).next_up()),
+        ] {
+            let outcome = equation.finish_bracket::<false>(lower, upper, time, MAX_ROOT_STEPS);
+            assert_eq!(outcome.err(), Some(Error::NoConvergence));
+        }
+    }
+
+    #[test]
+    fn a_closed_refined_bracket_is_not_an_exhausted_budget() {
+        // Beyond kx = 2 the ungrouped form of these inbound arcs leaves more
+        // than 8ε of the time at every anomaly the refinement can represent.
+        for (radial, transverse, x) in [
+            (-1.761, 0.0557, 2.474_257_282_351_931),
+            (-1.763, 0.0575, 2.086_761_341_791_901_5),
+        ] {
+            let equation = equation(radial, transverse);
+            assert!(equation.anomaly_scale * x > 2.0);
+            let left = sample(&equation, x, 0.0);
+            let right = sample(&equation, x.next_up(), 0.0);
+            let time = left.residual + 0.5 * (right.residual - left.residual);
+            for bound in [x, x.next_up()] {
+                assert!(!sample(&equation, bound, time).residual_within_tolerance(time));
+            }
+            let root = equation
+                .finish_bracket::<false>(x, x.next_up(), time, MAX_ROOT_STEPS)
+                .unwrap();
+            assert!((root.g1 / left.g1 - 1.0).abs() < 1e-14);
+            assert!((root.g2 / left.g2 - 1.0).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn the_work_limits_keep_their_documented_values() {
+        // No known input exhausts the root steps, so a larger limit could not
+        // be seen from outside.
+        assert_eq!(
+            (MAX_BRACKET_DOUBLINGS, MAX_ROOT_STEPS, SERIES_TERMS),
+            (64, 96, 20)
+        );
+    }
+
+    #[test]
+    fn an_exhausted_refinement_budget_is_reported() {
+        // One anomaly step at kx near 40 spans several values of the time
+        // residual, so the root needs the refined variable and its budget.
+        let equation = equation(0.5, 1.6);
+        let x = 40.0 / equation.anomaly_scale;
+        let (left, right) = (
+            sample(&equation, x, 0.0).residual,
+            sample(&equation, x.next_up(), 0.0).residual,
+        );
+        let time = left + 0.5 * (right - left);
+        let finish = |remaining| equation.finish_bracket::<false>(x, x.next_up(), time, remaining);
+        assert!(!sample(&equation, x, time).residual_within_tolerance(time));
+        assert!(finish(MAX_ROOT_STEPS).is_ok());
+        for remaining in [0, 1, 2] {
+            assert_eq!(finish(remaining).err(), Some(Error::NoConvergence));
+        }
     }
 
     #[test]

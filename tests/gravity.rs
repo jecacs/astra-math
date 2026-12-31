@@ -101,6 +101,44 @@ fn gravity_preserves_representable_components_at_extreme_scales() {
 }
 
 #[test]
+fn gravity_keeps_tiny_components_on_every_axis() {
+    use astra_math::Error;
+
+    // The distance equals the large component to over 600 digits. With
+    // μ = 1e308 every field below is -1e8 times the displacement. The
+    // direction component is 1e-350, which underflows to zero, or 1e-315,
+    // which keeps only about eight digits as a subnormal.
+    type Field = fn(Vector3) -> Result<Vector3, Error>;
+    let fields: [(&str, f64, Field); 3] = [
+        ("point mass", 1e100, |offset| point_mass(1e308, offset)),
+        ("outside sphere", 1e100, |offset| {
+            uniform_sphere(1e308, 1.0, offset)
+        }),
+        ("inside sphere", 5e99, |offset| {
+            uniform_sphere(1e308, 1e100, offset)
+        }),
+    ];
+    for (name, large, field) in fields {
+        for (large_axis, tiny_axis) in [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)] {
+            for tiny in [1e-250, -1e-250, 1e-215, -1e-215] {
+                let mut offset = [0.0; 3];
+                offset[large_axis] = large;
+                offset[tiny_axis] = tiny;
+                let actual = field(Vector3::new(offset[0], offset[1], offset[2])).unwrap();
+                for (actual, offset) in [actual.x, actual.y, actual.z].into_iter().zip(offset) {
+                    let expected = -1e8 * offset;
+                    assert!(
+                        (actual - expected).abs() <= 1e-14 * expected.abs(),
+                        "{name}, large axis {large_axis}, tiny axis {tiny_axis}: \
+                         got {actual:e}, expected {expected:e} m/s²"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn gravity_rejects_component_overflow_and_total_underflow() {
     use astra_math::Error;
 

@@ -2,7 +2,7 @@
 
 Astra Math is a Rust library for 3D geometry, moving reference frames, gravity and two-body motion. A single library target, `astra_math`, provides all four modules with `std`, double precision and no external dependencies. The API is experimental.
 
-Use a Rust 2024 toolchain. Run `cargo test --locked` from this directory, or `cargo doc --locked --no-deps` to build the API reference. The [design](docs/design.md) explains the conventions and numerical limits. The [test guide](docs/tdd.md) covers analytical examples, heap checks and benchmarking.
+The crate is tested with rustc 1.101.0; that is the only toolchain it has been verified with, so 1.101 is the minimum actually established; edition 2024 alone implies at least 1.85, but no older compiler was tested. Run `cargo test --locked` from this directory, or `cargo doc --locked --no-deps` to build the API reference. The [design](docs/design.md) explains the conventions and numerical limits. The [test guide](docs/tdd.md) covers analytical examples, extended qualification, heap checks and benchmarking.
 
 ## A test case for moving frames
 

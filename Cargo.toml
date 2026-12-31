@@ -2,6 +2,7 @@
 name = "astra-math"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.101"
 description = "Three-dimensional geometry, moving frames, gravity and two-body motion"
 include = ["/Cargo.toml", "/Cargo.lock", "/src/", "/tests/", "/benches/", "/README.md", "/docs/"]
 

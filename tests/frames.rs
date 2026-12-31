@@ -290,6 +290,61 @@ fn rejects_inconsistent_frame_and_epoch_tokens() {
 }
 
 #[test]
+fn every_tagged_operation_checks_both_tokens() {
+    let transform = moving_parent();
+    let source = offset_state(LOCAL);
+    let vector = source.position.0;
+    let direction = Direction::new(vector).unwrap();
+    // `then` compares the destination and epoch of the transform before it.
+    let before = stationary(CHILD, LOCAL);
+    assert!(transform.apply(source).is_ok());
+    assert!(transform.transform_vector(LOCAL, NOW, vector).is_ok());
+    assert!(transform.transform_direction(LOCAL, NOW, direction).is_ok());
+    assert!(before.then(transform).is_ok());
+
+    // One wrong token at a time, then both. The frame is checked first, and the
+    // destination frame is not a valid source.
+    let later = Epoch(6);
+    for (frame, epoch, error) in [
+        (CHILD, NOW, Error::FrameMismatch),
+        (PARENT, NOW, Error::FrameMismatch),
+        (LOCAL, later, Error::EpochMismatch),
+        (CHILD, later, Error::FrameMismatch),
+    ] {
+        let state = State {
+            frame,
+            epoch,
+            ..source
+        };
+        assert_eq!(
+            transform.apply(state),
+            Err(error),
+            "state in {frame:?} at {epoch:?}"
+        );
+        assert_eq!(
+            transform.transform_vector(frame, epoch, vector),
+            Err(error),
+            "vector in {frame:?} at {epoch:?}"
+        );
+        assert_eq!(
+            transform.transform_direction(frame, epoch, direction),
+            Err(error),
+            "direction in {frame:?} at {epoch:?}"
+        );
+        let before = Transform {
+            to: frame,
+            epoch,
+            ..before
+        };
+        assert_eq!(
+            before.then(transform),
+            Err(error),
+            "composition through {frame:?} at {epoch:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_invalid_directions_rotations_and_states() {
     let axis = Vector3::new(1.0, 0.0, 0.0);
     let non_finite = Vector3::new(f64::NAN, 1.0, 0.0);
@@ -355,6 +410,52 @@ fn rejects_invalid_directions_rotations_and_states() {
             invalid.then(stationary(PARENT, CHILD)),
             Err(Error::NonFinite)
         );
+    }
+}
+
+#[test]
+fn directions_reject_every_non_finite_transform_field() {
+    // Only the rotation affects a direction, and its private components are
+    // always finite. The other three fields still have to be valid.
+    let direction = Direction::new(Vector3::new(2.0, 3.0, 4.0)).unwrap();
+    let transform = moving_parent();
+    assert!(transform.transform_direction(LOCAL, NOW, direction).is_ok());
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for field in [
+            Vector3::new(value, 1.0, 2.0),
+            Vector3::new(1.0, value, 2.0),
+            Vector3::new(1.0, 2.0, value),
+        ] {
+            for (name, invalid) in [
+                (
+                    "origin",
+                    Transform {
+                        origin: Point3(field),
+                        ..transform
+                    },
+                ),
+                (
+                    "origin velocity",
+                    Transform {
+                        origin_velocity: Velocity(field),
+                        ..transform
+                    },
+                ),
+                (
+                    "angular velocity",
+                    Transform {
+                        angular_velocity: AngularVelocity(field),
+                        ..transform
+                    },
+                ),
+            ] {
+                assert_eq!(
+                    invalid.transform_direction(LOCAL, NOW, direction),
+                    Err(Error::NonFinite),
+                    "{name} {field:?}"
+                );
+            }
+        }
     }
 }
 

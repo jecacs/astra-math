@@ -3490,3 +3490,29 @@ fn short_outer_ellipse_preserves_resolved_neighbors_of_the_radius_return() {
         short_outer_return_reference(time, reference);
     }
 }
+
+#[test]
+fn a_bound_outer_arc_uses_the_represented_energy_for_the_signed_limit() {
+    // The exact represented inputs give α = 0.0039062499999999665…,
+    // below 2⁻⁸. The left-associated binary64 squared speed puts α above it.
+    let initial = orbit(
+        Vector3::new(1.0, 0.0, 0.0),
+        Vector3::new(0.607_178_120_764_328_4, 0.061_395_660_079_110_35, 0.2),
+    );
+    let mu = 0.206_620_905_161_118_33;
+    // Independent Decimal solution of E − e sin(E) at this exact time.
+    // Apoapsis is at 28307.69105588639142037644… s and r·v is +5.29046e-15.
+    let expected = orbit(
+        Vector3::new(
+            403.624_290_598_985_45,
+            92.393_065_471_624_13,
+            300.975_884_460_147_8,
+        ),
+        Vector3::new(
+            -0.000_251_369_385_862_253,
+            9.457_030_422_260_025e-5,
+            0.000_308_068_368_678_643_65,
+        ),
+    );
+    signed_ellipse_case(initial, mu, 0x40db_a4ec_3a42_77ed, expected, 1.0, true);
+}

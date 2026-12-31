@@ -10,6 +10,7 @@ const INPUTS: usize = 32;
 const ITERATIONS: usize = 128;
 const WARMUP: usize = 4;
 const SAMPLES: usize = 25;
+const WORKLOADS: usize = 25;
 
 fn batch<T, U>(inputs: &[T; INPUTS], operation: &impl Fn(&T) -> U) {
     for _ in 0..ITERATIONS {
@@ -38,6 +39,21 @@ fn benchmark<T, U>(name: &str, inputs: &[T; INPUTS], operation: impl Fn(&T) -> U
     );
 }
 
+// Counts the workloads whose references have passed and times them on request.
+struct Bench {
+    timed: bool,
+    workloads: usize,
+}
+
+impl Bench {
+    fn run<T, U>(&mut self, name: &str, inputs: &[T; INPUTS], operation: impl Fn(&T) -> U) {
+        self.workloads += 1;
+        if self.timed {
+            benchmark(name, inputs, operation);
+        }
+    }
+}
+
 fn v(x: f64, y: f64, z: f64) -> Vector3 {
     Vector3::new(x, y, z)
 }
@@ -54,7 +70,7 @@ fn near(actual: Vector3, expected: Vector3, tolerance: f64) {
     }
 }
 
-fn geometry() {
+fn geometry(bench: &mut Bench) {
     let displacement = std::array::from_fn(|i| v(3.0, 4.0, i as f64 / 8.0));
     let rotations = std::array::from_fn(|i| {
         let angle = (i as f64 - 16.0) / 8.0;
@@ -85,19 +101,19 @@ fn geometry() {
         );
     }
 
-    benchmark("vector norm", &displacement, |input| input.norm());
-    benchmark("normalize direction", &displacement, |input| {
+    bench.run("vector norm", &displacement, |input| input.norm());
+    bench.run("normalize direction", &displacement, |input| {
         Direction::new(*input)
     });
-    benchmark("build rotation", &rotations, |&(axis, angle)| {
+    bench.run("build rotation", &rotations, |&(axis, angle)| {
         Rotation::from_axis_angle(axis, angle)
     });
-    benchmark("rotate vector", &rotate, |&(rotation, input)| {
+    bench.run("rotate vector", &rotate, |&(rotation, input)| {
         rotation.rotate(input)
     });
 }
 
-fn frame_cases() {
+fn frame_cases(bench: &mut Bench) {
     let frames = std::array::from_fn(|i| {
         let frame = Transform {
             from: FrameId(1),
@@ -148,16 +164,16 @@ fn frame_cases() {
         near(out.position.0, v(99.0 + 2.0 * offset, -25.0, 15.0), 1e-12);
         near(out.velocity.0, v(21.0, 7.0, 39.0), 1e-12);
     }
-    benchmark("frame apply", &frames, |&(frame, local, _)| {
+    bench.run("frame apply", &frames, |&(frame, local, _)| {
         frame.apply(local)
     });
-    benchmark("frame inverse", &frames, |&(frame, _, _)| frame.inverse());
-    benchmark("frame composition", &frames, |&(frame, _, child)| {
+    bench.run("frame inverse", &frames, |&(frame, _, _)| frame.inverse());
+    bench.run("frame composition", &frames, |&(frame, _, child)| {
         child.then(frame)
     });
 }
 
-fn field_cases() {
+fn field_cases(bench: &mut Bench) {
     let inputs = std::array::from_fn(|i| {
         let scale = 0.5 + i as f64 / 16.0;
         (125.0, 5.0, v(3.0 * scale, 4.0 * scale, 0.0), scale)
@@ -176,10 +192,10 @@ fn field_cases() {
             1e-12,
         );
     }
-    benchmark("point mass", &inputs, |&(mu, _, displacement, _)| {
+    bench.run("point mass", &inputs, |&(mu, _, displacement, _)| {
         gravity::point_mass(mu, displacement)
     });
-    benchmark(
+    bench.run(
         "uniform sphere",
         &inputs,
         |&(mu, radius, displacement, _)| gravity::uniform_sphere(mu, radius, displacement),
@@ -193,7 +209,15 @@ fn inertial(position: Vector3, velocity: Vector3) -> kepler::InertialState {
     }
 }
 
-fn conic(name: &str, mu: f64, speed: f64, seconds: f64, position: Vector3, velocity: Vector3) {
+fn conic(
+    bench: &mut Bench,
+    name: &str,
+    mu: f64,
+    speed: f64,
+    seconds: f64,
+    position: Vector3,
+    velocity: Vector3,
+) {
     // Scale length, time and mu together so velocity is unchanged.
     // At periapsis, reversing elapsed time reflects y and reverses the x velocity.
     let inputs = std::array::from_fn(|i| {
@@ -232,7 +256,7 @@ fn conic(name: &str, mu: f64, speed: f64, seconds: f64, position: Vector3, veloc
         assert!((energy - (speed * speed / 2.0 - mu)).abs() <= 1e-10);
         assert!((momentum - scale * speed).abs() <= 1e-10 * scale * speed);
     }
-    benchmark(name, &inputs, propagate);
+    bench.run(name, &inputs, propagate);
 }
 
 struct HyperbolicReference {
@@ -248,7 +272,12 @@ fn length(vector: Vector3) -> f64 {
     vector.x.hypot(vector.y).hypot(vector.z)
 }
 
-fn signed_hyperbola(name: &str, reference: HyperbolicReference, limits: (f64, f64)) {
+fn signed_hyperbola(
+    bench: &mut Bench,
+    name: &str,
+    reference: HyperbolicReference,
+    limits: (f64, f64),
+) {
     // Power-of-two similarity scaling and time reversal preserve a common
     // direct reference for checking all varied inputs outside the timer.
     let inputs = std::array::from_fn(|i| {
@@ -294,10 +323,10 @@ fn signed_hyperbola(name: &str, reference: HyperbolicReference, limits: (f64, f6
             "{name}: specific energy changed"
         );
     }
-    benchmark(name, &inputs, propagate);
+    bench.run(name, &inputs, propagate);
 }
 
-fn hyperbolic_stress_cases() {
+fn hyperbolic_stress_cases(bench: &mut Bench) {
     let incoming = HyperbolicReference {
         mu: 4.902_800_118e12,
         radius: 384_400_000.0,
@@ -306,7 +335,7 @@ fn hyperbolic_stress_cases() {
         final_position: v(-768_912_703.268_019_1, -18_137_105.275_046_635, 0.0),
         final_velocity: v(-10_995.703_320_883_238, -294.361_411_564_746_5, 0.0),
     };
-    signed_hyperbola("incoming flyby", incoming, (0.1, 1e-6));
+    signed_hyperbola(bench, "incoming flyby", incoming, (0.1, 1e-6));
 
     let delta = 1.0 / 65_536.0;
     let unbound = HyperbolicReference {
@@ -329,7 +358,7 @@ fn hyperbolic_stress_cases() {
         1e-8 * length(unbound.final_position),
         1e-8 * length(unbound.final_velocity),
     );
-    signed_hyperbola("long unbound", unbound, limits);
+    signed_hyperbola(bench, "long unbound", unbound, limits);
 }
 
 type OrbitInput = (kepler::InertialState, f64, f64);
@@ -359,6 +388,7 @@ fn compensated_cross(a: Vector3, b: Vector3) -> Vector3 {
 }
 
 fn benchmark_scaled_arc(
+    bench: &mut Bench,
     name: &str,
     initial: kepler::InertialState,
     seconds: f64,
@@ -406,16 +436,17 @@ fn benchmark_scaled_arc(
             }
         }
     }
-    benchmark(name, &inputs, propagate_sample);
+    bench.run(name, &inputs, propagate_sample);
 }
 
-fn near_apoapsis_cases() {
+fn near_apoapsis_cases(bench: &mut Bench) {
     let initial = inertial(
         v(1.0, 2.0_f64.powi(-26) * (1.0 - 2.0_f64.powi(-20)), 0.0),
         v(1.0, 1.0 - f64::EPSILON / 2.0, 0.0),
     );
     // Classical elliptic-anomaly reference at about 0.875 half-periods.
     benchmark_scaled_arc(
+        bench,
         "near apoapsis",
         initial,
         f64::from_bits(0x46af_19a6_e42b_933d),
@@ -426,6 +457,7 @@ fn near_apoapsis_cases() {
     );
     // The true elapsed fraction exceeds 0.5 and the phase proxy exceeds its limit.
     benchmark_scaled_arc(
+        bench,
         "apoapsis phase guard",
         initial,
         f64::from_bits(0x46b1_c583_f01b_1f1c),
@@ -433,7 +465,7 @@ fn near_apoapsis_cases() {
     );
 }
 
-fn exact_plane_cases() {
+fn exact_plane_cases(bench: &mut Bench) {
     let delta = 2.0_f64.powi(-47);
     let inputs = std::array::from_fn(|i| {
         let z = if (i / 2).is_multiple_of(2) {
@@ -463,12 +495,13 @@ fn exact_plane_cases() {
             }
         }
     }
-    benchmark("exact plane tie", &inputs, propagate_sample);
+    bench.run("exact plane tie", &inputs, propagate_sample);
 }
 
-fn oblique_plane_cases() {
+fn oblique_plane_cases(bench: &mut Bench) {
     // Direct hyperbolic-anomaly references with narrowly resolved input or output planes.
     benchmark_scaled_arc(
+        bench,
         "oblique input plane",
         inertial(
             v(6.0, 5.0, -6.0),
@@ -494,6 +527,7 @@ fn oblique_plane_cases() {
     );
     let initial = inertial(v(6.0, -2.0, -3.0), v(-7.0, 10.0, -5.0));
     benchmark_scaled_arc(
+        bench,
         "oblique output plane",
         initial,
         -32_711_475_171_083.02,
@@ -512,6 +546,7 @@ fn oblique_plane_cases() {
     );
     // Doubling the duration moves the exact separation below 32 epsilon.
     benchmark_scaled_arc(
+        bench,
         "output plane guard",
         initial,
         -65_422_950_342_166.04,
@@ -519,12 +554,13 @@ fn oblique_plane_cases() {
     );
 }
 
-fn orbit_cases() {
+fn orbit_cases(bench: &mut Bench) {
     let ellipse_half_period = TAU * 2.0_f64.sqrt();
     let hyperbolic_speed = 3.0_f64.sqrt();
     let escape_step = 1.0 / 1_048_576.0;
 
     conic(
+        bench,
         "circular",
         1.0,
         1.0,
@@ -533,6 +569,7 @@ fn orbit_cases() {
         v(-1.0, 0.0, 0.0),
     );
     conic(
+        bench,
         "elliptic",
         1.0,
         1.5_f64.sqrt(),
@@ -541,6 +578,7 @@ fn orbit_cases() {
         v(0.0, -1.0 / 6.0_f64.sqrt(), 0.0),
     );
     conic(
+        bench,
         "hyperbolic",
         1.0,
         hyperbolic_speed,
@@ -549,6 +587,7 @@ fn orbit_cases() {
         v(-1.0 / hyperbolic_speed, 2.0 / hyperbolic_speed, 0.0),
     );
     conic(
+        bench,
         "parabolic",
         2.0,
         2.0,
@@ -557,6 +596,7 @@ fn orbit_cases() {
         v(-1.0, 1.0, 0.0),
     );
     conic(
+        bench,
         "below escape",
         2.0,
         2.0 * (1.0 - escape_step),
@@ -565,6 +605,7 @@ fn orbit_cases() {
         v(-1.000_000_953_675_153, 0.999_996_757_505_157, 0.0),
     );
     conic(
+        bench,
         "above escape",
         2.0,
         2.0 * (1.0 + escape_step),
@@ -573,6 +614,7 @@ fn orbit_cases() {
         v(-0.999_999_046_326_520, 1.000_003_242_490_509, 0.0),
     );
     conic(
+        bench,
         "long arc (10.5 T)",
         1.0,
         1.5_f64.sqrt(),
@@ -606,7 +648,7 @@ fn predict(input: &OrbitPrediction) -> Result<(Vector3, kepler::InertialState), 
     Ok((acceleration, predicted))
 }
 
-fn mixed_workload() {
+fn mixed_workload(bench: &mut Bench) {
     // Convert observations in rotating axes to inertial state, sample gravity, then
     // predict the same vehicle's orbit. Each batch traverses different observations.
     let inputs = std::array::from_fn(|i| {
@@ -658,29 +700,36 @@ fn mixed_workload() {
             1e-6,
         );
     }
-    benchmark("mixed prediction", &inputs, predict);
+    bench.run("mixed prediction", &inputs, predict);
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let Some(mode) = args.next() else {
-        return;
+    // Cargo passes `--bench` only to time the workloads. As a test, which can
+    // also receive filters and test options, this target checks every reference.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let timed = args.iter().any(|arg| arg == "--bench");
+    if timed {
+        assert!(args.len() == 1, "expected --bench");
+        println!(
+            "{INPUTS} varied inputs per iteration, {ITERATIONS} iterations per batch, numerical preflight, {WARMUP} warm-up batches, {SAMPLES} measured batches"
+        );
+        println!("One operation is one public call or one complete mixed prediction");
+    }
+    let mut bench = Bench {
+        timed,
+        workloads: 0,
     };
-    assert!(
-        mode == "--bench" && args.next().is_none(),
-        "expected --bench"
-    );
-    println!(
-        "{INPUTS} varied inputs per iteration, {ITERATIONS} iterations per batch, numerical preflight, {WARMUP} warm-up batches, {SAMPLES} measured batches"
-    );
-    println!("One operation is one public call or one complete mixed prediction");
-    geometry();
-    frame_cases();
-    field_cases();
-    orbit_cases();
-    mixed_workload();
-    hyperbolic_stress_cases();
-    near_apoapsis_cases();
-    oblique_plane_cases();
-    exact_plane_cases();
+    geometry(&mut bench);
+    frame_cases(&mut bench);
+    field_cases(&mut bench);
+    orbit_cases(&mut bench);
+    mixed_workload(&mut bench);
+    hyperbolic_stress_cases(&mut bench);
+    near_apoapsis_cases(&mut bench);
+    oblique_plane_cases(&mut bench);
+    exact_plane_cases(&mut bench);
+    assert_eq!(bench.workloads, WORKLOADS, "benchmark workload missing");
+    if !timed {
+        println!("{WORKLOADS} workloads match their references, nothing timed");
+    }
 }

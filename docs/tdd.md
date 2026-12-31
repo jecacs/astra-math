@@ -1,6 +1,6 @@
 # Testing geometry and motion
 
-Start in the package root with a Rust 2024 toolchain. All four modules are always available. The integration tests use only the public library and inline fixtures. The historical research directory is optional.
+Start in the package root with the toolchain named in the [README](../README.md). All four modules are always available. The integration tests use only the public library and inline fixtures. The historical research directory is optional.
 
 ## Adding a behavior
 
@@ -132,7 +132,13 @@ For μ = 1, r₀ = (1, 0, 0) and v₀ = (0, √1.5, 0), compare propagation over
 
 ### Short arcs with unobservable radius growth
 
-Take μ = 1, r₀ = (1, 0, 0) and v₀ = (2⁻²⁶, 2⁻¹², 0). Duration bits `3e50000010000011` give an inward radial dot of approximately −1.102904065 × 10⁻²⁴ m²/s. With initial x velocity 2⁻²⁷ and bits `3e40000010000010`, the dot is about +2.757284568 × 10⁻²⁵ m²/s. The endpoint radius can round to its starting value. Compare the represented output dot with the physical direction from an independent conic before rounding its two vectors. A correct tight state or a justified precision error is admissible. Require accurate states on both sides at a separation of four representable durations. Repeat for transverse speed 1/16 at `3e50101010101011` and `3e40101010101010`, reversing both velocity and time and rescaling the inputs.
+Take μ = 1, r₀ = (1, 0, 0) and v₀ = (2⁻²⁶, 2⁻¹², 0). Duration bits `3e50000010000011` give an inward radial dot of approximately −1.102904065 × 10⁻²⁴ m²/s. With initial x velocity 2⁻²⁷ and bits `3e40000010000010`, the dot is about +2.757284568 × 10⁻²⁵ m²/s. The endpoint radius can round to its starting value. Repeat for transverse speed 1/16 at `3e50101010101011` and `3e40101010101010`, where the dots are about −8.789 × 10⁻²⁵ and +3.797 × 10⁻²⁵ m²/s, reversing both velocity and time and rescaling the inputs.
+
+These starts lie at α ≈ 2, far from escape. Require the physical sign of r·v on success, in addition to the vector limits. `OutOfRange` is permitted at the central instants when that sign cannot be resolved and represented. Four representable durations away on either side, require successful states with the two physical signs. Take the physical dot from an independent conic before rounding its vectors, then test the dot of the represented output components separately. An oblique start at α = 1.9995, moved by 1.2 × 10⁻¹⁵ s, has a physical dot of about −3 × 10⁻³⁵ m²/s. Check that it computes with the physical sign and within a few roundings of both vectors.
+
+For μ = 1, r₀ = (1, 0, 0) and v₀ = (2⁻²⁴, 0.5, 0), time bits `3e7555555555555b` give a positive physical dot of 1.0060967154 × 10⁻²² m²/s. Test this case, a non-axis-aligned short turn and an oblique odd-half-turn arrival against the independent conic. The signed check must catch the wrong side even when both vectors pass. Keep the 0.1 mm/s lunar drift and the nearly circular arrival whose resolved radius grows by about 1.26 × 10⁻¹⁵ of its initial value as controls for over-restriction.
+
+For an oblique start use μ = 27, r₀ = (1, 2, 2) and velocity bits `3fffae147ae147ae`, `3fefae147ae147af`, `bfffae147ae147ae`. The exact initial dot is 2⁻⁵² m²/s although its ordinary uncertainty interval covers zero. At duration bits `3cd65579ecd8b140` the physical dot is about +1.84094 × 10⁻³³ m²/s. The immediate lower and higher time neighbors have physical dots of opposite sign. Accept an accurate signed state or `OutOfRange` at these tight epochs. Require signed successes at one eighth and 32 times that duration, and check exactly tangential and inward one- and two-ULP velocity variants. Repeat after rescaling length by 2⁻³⁰⁰, speed by 2²²⁵ and time by 2⁻⁵²⁵. Check the original and time-reversed states.
 
 For an independent check of the direction, define σ as the initial radial velocity in circular-speed units and b = √α σ. Starting outside the semi-major axis and moving outward, the positive dimensionless time to apoapsis is (atan(b/(α − 1)) + b) / (α√α). Compare in higher precision using the exact supplied floating-point values. The relative position and velocity error limits still apply individually.
 
@@ -141,6 +147,94 @@ Also test ordinary short motion from an outer tangential start. At unit radius a
 ### Returning below the starting radius
 
 With unit radius and μ, start at (1, 0, 0) with velocity (0.093, 0.5, 0). Time bits `3fcff2d783130561` are just past the second crossing of the starting radius. The physical radial dot is about −0.09300000741351 m²/s. The time to the second crossing is twice the time to apoapsis given above. Require a computed state on both sides of this crossing, after reversal of time and velocity, and across the change of numerical method at dimensionless duration 1/4. The conservatism of a local expansion alone cannot justify refusal.
+
+### Exact energy classification near escape
+
+At μ = 0.20662090516111833, r₀ = (1, 0, 0) and v₀ = (0.6071781207643284, 0.06139566007911035, 0.2), the represented inputs give α − 2⁻⁸ ≈ −3.34834 × 10⁻¹⁷. The ordinary velocity dot puts α above the threshold. For duration bits `40dba4ec3a4277ed`, the physical r·v is +5.2904649722 × 10⁻¹⁵ m²/s. Check sign or `OutOfRange` near the center and require signed successes at ±1 µs. Increasing μ by one binary64 step gives a resolved α above the threshold and a valid state at its nearby apoapsis. Independently, use r₀ = (1321447, 1454357, −1758198) m, v₀ = (1228.875, 21.625, 1614.875) m/s and μ = 5440323791577.779 m³/s². Here α − 2⁻⁸ ≈ +2.324066 × 10⁻¹⁸. Require success at 23622172.72864325 s and both ±1 and ±32 representable neighbors, reversing velocity and time as well. A raw classification or one with an allowance on already rounded α can incorrectly refuse this window. Check the inclusive limit using μ = 3 and v₀ = (2.375, 0.3125, 0.5) at unit radius, which give exact α = 2⁻⁸. Run both signs of elapsed time and permute the components. These cases distinguish errors in energy classification, vector resolution and the sign of the actual returned dot.
+
+## Arriving at an apsis
+
+Nothing is ill-conditioned at the apsis of an ordinary orbit. Only the sign of r·v is undefined there. The [apsis tests](../tests/kepler_apsides.rs) require a state at the exact binary64 time of the event, one, 40 and 2,000 representable steps away, and at ±10⁻⁹ and ±10⁻⁶ s. Use both apsides, starts away from an apsis, tilted bases and both signs of time. For an Earth orbit with μ = 3.98600435507 × 10¹⁴ m³/s² start at (7000000, 0, 0) m with (200, 7500, 0) m/s. The next periapsis is at 3951.1230447381377 s, more than half a period ahead. Expect (−2818050.3183488552, −6100385.893176042, 0) m and (7092.511276389941, −3276.358907504729, 0) m/s.
+
+Slow and steep ballistic starts are ordinary too, although their orbits are almost straight lines. The two rows of each start are its first and second apoapsis. The state is given in the starting basis with r₀ along the first axis. The Earth start is at 6371 km. The lunar ones, with μ = 4.902800118 × 10¹² m³/s², are at 1737.4 km except for the last at 50,000 km.
+
+| Start velocity (m/s) | Time (s) | Position (m) | Velocity (m/s) |
+|---|---:|---|---|
+| Moon (50, 50) | 30.82954019934134 | (1738169.941309967, 1541.248954280285) | (−0.0443157194639719, 49.977812660236445) |
+| | 2331.4230445417375 | (1738169.941309967, 1541.2489542802919) | (−0.04431571946419165, 49.977812660236445) |
+| Moon (300, 100) | 189.38627906432728 | (1765555.0537295481, 18836.48596617494) | (−1.0497544979790998, 98.39411461407862) |
+| | 2549.3673733485825 | (1765555.0537295481, 18836.48596617495) | (−1.049754497979316, 98.39411461407862) |
+| Moon (300, 145) | 190.13978409395136 | (1765554.7345542759, 27420.40997263799) | (−2.215514773797147, 142.65332291733571) |
+| | 2557.178344303026 | (1765554.7345542759, 27420.40997263799) | (−2.2155147737971785, 142.65332291733571) |
+| Earth (1500, 400) | 156.89449508181497 | (6487658.824073017, 62376.52179313771) | (−3.776353139210032, 392.77103086415855) |
+| | 1999.1360861045807 | (6487658.824073017, 62376.521793137734) | (−3.7763531392104492, 392.77103086415855) |
+| Moon (5, 10), from 50,000 km | 2552.6002988637524 | (50006374.71504297, 25524.916038970016) | (−0.005103680414439844, 9.998722614430505) |
+| | 357597.3892441301 | (50006374.71504297, 25524.91603897025) | (−0.005103680414485872, 9.998722614430505) |
+
+Around the first apoapsis of the last start, every offset of a power of two representable steps up to 2¹⁵, about 15 ns, must compute. Then sample any direction from the surface to 500,000 km at 1% to 140% of the local circular speed. Every arrival at the first apoapsis and around it must compute.
+
+Compare position and velocity separately with these limits. They apply to the represented inputs in any basis.
+
+| Case | Position | Velocity |
+|---|---:|---:|
+| Circular starts of 1/60 and 1000/60 s, quarter turns around the Earth and the Moon, lunar transfers | 0.001 m | 10⁻⁶ m/s |
+| 10 and 10.25 turns around the Earth and the Moon, transfer from 6771 to 384400 km | 0.01 m | 10⁻⁵ m/s |
+| Slow and steep starts around their apoapses | 0.001 m | 10⁻⁶ m/s |
+| Solar quarter, 10 and 10.25 turns, transfer from 1 to 1.524 au | 1 m | 10⁻⁵ m/s |
+| Other resolved arcs | 10⁻⁸ relative | 10⁻⁸ relative |
+
+A basis can decide between success and refusal if a test on r·v is misapplied. Rotate a lunar transfer from 1837.4 to 1937.4 km by every whole degree and require the opposite apsis each time. Feed 2,400 steps of 1/60 s around the Earth back into the propagator in four directions. Rounding makes such an orbit slightly eccentric, so it passes turning points constantly. Hold the drift of radius, energy and the angular momentum vector to 4ε per step.
+
+### Where the signed certificate applies
+
+The [design](design.md#where-the-radial-direction-is-certified) requires a certified radial sign for bound starts near escape with α = 2 − |r₀||v₀|²/μ ≤ 2⁻⁸ at endpoints beyond the semi-major axis. The examples in this guide that depend on this check have α between 5 × 10⁻⁸ and 1/500.
+
+Pin the limit from both sides. At unit radius and μ use |v₀|² = 2 − α and send between 0.1% and 99.99% of it into the transverse direction, with the radial rest inward or outward. At α = 2⁻⁸(1 + 10⁻⁶) every arrival at the exact apoapsis time must compute. At 2⁻⁸(1 − 10⁻⁶) each must return `OutOfRange`. Offsets of 10⁻⁶ of the elapsed time must compute on both sides with the physical direction. Repeat with 0, 1, 7 and 40 whole turns before the event.
+
+Below the limit accept a refusal or the physical direction of the returned components, and require some refusals. A certificate that never refuses is not checking the sign. Compute r·v from exact products, since its rounded value can have the wrong sign. Include tangential departures below α = 2⁻¹⁰. They use the general estimate, and without its sign test more than a third of their exact arrivals would move the wrong way. For μ = 1 and r₀ = (1, 0, 0) take a tangential speed with bits `3ff6a01f53f4b342` at time bits `411e37c38f41ee99`, and `3ff6a09daced43d4` at `41d11f302e63b602`. Both states still move outward, with r·v = 2.667 × 10⁻¹⁵ and 1.155 × 10⁻¹³ m²/s. For a case that no paired arithmetic can sign, choose a nearly tangential start whose tiny radial component moves the apoapsis onto the represented time. With velocity bits `bd07e0e835fc4c02` and `3ff69bc9bcef987b` and time bits `40cfde4119c83c2a` the physical r·v is about −10⁻³³ m²/s.
+
+Arrivals at a periapsis need no sign, so starts near escape must compute there. Eccentricity alone is no reason to refuse either. Test it up to 0.99999 from starts outside the near-escape range.
+
+### The velocity limit
+
+The [guard tests](../tests/kepler_guards.rs) cover endpoints whose position is right and whose velocity is not. With unit radius and μ, velocity bits `3ff69e409ea715ca` and `3d4848ba527ea573` and time bits `40e73b00083e86ca`, the reference is (1224.2165314929393, 2.986124294010207 × 10⁻¹⁰) m and (−1.8991096252535187 × 10⁻¹⁴, 1.4094635604122399 × 10⁻¹⁶) m/s. Without a limit on the estimated velocity error the answer is wrong by 11%. Other cases go wrong by more than 10⁻⁸ if the limit is loosened to 10⁻⁷ or 10⁻⁶, or if ordinary ellipses are exempt after many turns. Accept a refusal or a velocity within 10⁻⁸, and require the resolved parts of the same orbits to compute.
+
+The limit covers the whole outer half of the orbit and not only the neighborhood of apoapsis. After 884,168.8 turns the start (0.7187534345753436, 0.42017594068655323, 0.5539365298969887) m, (−1.0451320426230657, −0.3787450573601936, −0.5364504344363372) m/s with unit μ and time bits `41701bcfeb9b9ce4` ends 1.45 semi-major axes from the center. Its velocity would be wrong by 1.2 × 10⁻⁸.
+
+The [short-arc estimate](design.md#short-motion-near-a-radial-turning-point) also covers radial cancellation from a start resolvably beyond the semi-major axis. With unit radius and μ, velocity bits `3e3c00581118225f` and `3b92af5a16f69cb6` and time bits `3e3c005811182253`, the radial motion cancels to a remainder far below the rounding of its two parts. Without a check the velocity is wrong by 1.9 × 10⁻⁴ of its size. The estimate has to scale with the motion. A drift of (10⁻⁴, 10⁻⁴) m/s from the lunar surface at 1737.4 km reaches its apoapsis after 6.156805677061497 × 10⁻⁵ s and must compute there.
+
+Arcs with 1 − e² > 2⁻⁷ and no removed period skip the general velocity estimate. The local short-arc estimate can still apply. Sample them just outside that boundary, from starts near periapsis where the energy is least certain, and require a relative velocity error below the derived bound of 6 × 10⁻¹⁰. After many turns a tangential start can be limited by the phase policy alone. The [design](design.md#elapsed-phase-and-velocity-near-apoapsis) names all cases and derives a bound from the time limit, 10⁻⁷/√(2 − r/a) of the speed. Test such arcs against that bound and against the effect of one rounding of each input. With unit μ, r₀ = (1, 0, 0), tangential speed bits `3ff69f2bf3593898` and time bits `41c157100b78e8a2`, expect (−2000.7498367131943, 3.5924834150104604 × 10⁻⁵, 0) m and (−1.2699759297549155 × 10⁻⁸, −0.0007066651952033645, 0) m/s. The call computes, and its velocity error of 3.3 × 10⁻⁸ is part of the present behavior. A radial speed of 10⁻¹² must bring back the refusal.
+
+## Flybys at the limit of rounding
+
+The [flyby tests](../tests/kepler_flybys.rs) start with four slow passes that leave no iterations to blame. For μ = 4.902800118 × 10¹² m³/s², (20000000, 0, 0) m and (−755, 235, 0) m/s, the state after 39915 s is (1272635.5332603431, −19731851.080166265, 0) m and (285.98606143430464, −741.0089932103626, 0) m/s. Require it and its neighbors at ±1 s within 0.001 m and 10⁻⁶ m/s. Add cases across the whole series range, down to kx = 0.78, so that moving the refinement threshold cannot pass for a solution.
+
+Test false refusals separately from wrong answers. One test requires every ordinary flyby and transfer return in a fixed list and sample to compute. Another compares each computed state with the reference. Near a very small periapsis the same root error can exceed the local time scale. Require `OutOfRange` there, since no budget is exhausted. The same holds for bound falls that end close to the center. With unit μ and r₀ = (1, 0, 0) use the velocity bits `bfe47b9f05607b67` and `3e71cf626c6ae277` at time bits `3fe6426fa05d9f52`, and `bff5bcbbe464240e` and `3e807e123492e74a` at `3fdee5fd480b0081`.
+
+Of two adjacent anomalies around a root, both can meet the rounding bound. The one with the smaller residual must be returned. For velocity bits `bff97445d9adaa2c` and `3fa8e0ae333c49a5` at `3feb77d070a01e89` it is within one input rounding of the exact position and the other end is not. The module's own tests check the choice on a run of 400 adjacent pairs. They also check that a residual above the rounding bound, a one-sided bracket and a spent refinement budget still give `NoConvergence`, and pin the limits of 64 doublings, 96 root steps and 20 series terms.
+
+The clock itself limits a fast pass. A start at (2³⁰, 0) m with (−16384, 2⁻²⁶) m/s and μ = 2⁻²² m³/s² is closest to the center at 65536 s. The allowance of 64ε of that duration equals 10⁻⁷ of the time to cross the final radius 9.313 ms after the passage. Require `OutOfRange` at 0.9 times this offset and a state at 1.1 times.
+
+## The separate reference
+
+[`kepler_oracle.rs`](../tests/kepler_oracle.rs) solves Kepler's equation for the eccentric or hyperbolic anomaly in double-double arithmetic, in the basis of the eccentricity and angular momentum vectors. It uses no universal variable and no code of the library. Its own tests compare it with endpoints that a third program computed at 500 and 900 bits, stored as a binary64 value and its remainder. One of them starts nearly radially at 4 × 10⁻¹⁰ of the circular speed, where the semi-minor axis almost vanishes. It also reports how far the exact endpoint moves when each input is rounded once. Use that conditioning to judge an error in cases where a fixed limit would be arbitrary.
+
+## Extended qualification
+
+```sh
+cargo test --locked --release --test kepler_extended -- --ignored --nocapture
+```
+
+These tests are ignored by default. In release mode they take about half a minute on a large desktop processor and print the seeds, populations, conditioning ranges, worst errors and first failure.
+
+* Sixteen circular chains of 1,000,000 steps each, around the Earth and the Moon at 1/60 and 1 s. Every step must compute. The drift bounds assume 8ε per step in a constant direction. They are loose and give no accuracy guarantee for chained steps.
+* The named transfers and arrivals at both apsides in 2,560 random bases per case, with no refusal. Eccentricities reach 0.99999.
+* 1,290,240 arrivals at and within 10⁻⁶ s of the first apoapsis from slow and steep starts in any direction, from the surface to 500,000 km, with no refusal.
+* 1,280,000 nearly symmetric flybys with e from 1.0001 to 1.1, all of which must compute, then 512,000 flybys of any duration and 256,000 deep plunges.
+* 256,000 tangential departures at 70% to 100% of the time limit, where no velocity estimate applies.
+* Ellipses with up to 2²¹ turns and nearly parabolic ellipses around their apoapses. Every refusal must follow from a documented limit that the test evaluates from the reference orbit. For starts near escape every computed state beyond the semi-major axis must move in the physical direction. Other starts on the same orbits must never be refused for their radial sign.
+
+Each endpoint of a bound arc is held to the limit that applies to it, 10⁻⁸ where the velocity is estimated and the bound from the time limit elsewhere. The output lists the worst case of every class. Expect about 3 × 10⁻⁷ for the tangential departures and less than 10⁻⁸ under the estimate.
 
 ## Resolving the orbital plane
 
@@ -152,7 +246,7 @@ Check the signed momentum and oblique determinant allowance above even when the 
 
 Use exact error variants for invalid parameters, mismatched frames and mismatched epochs. Check a zero axis, non-finite coordinates and elapsed times, overflow and zero-duration validation. A nonzero radial velocity with a transverse component is supported. A purely radial orbit is degenerate.
 
-At unit μ and radius, the tangential speed just below √2 can make the computed period unreliable. The test rejects that apparent one-period return. For an exactly parabolic state at (1, 0, 0) m with velocity (0, 1, 1) m/s and μ = 1 m³/s², 10¹⁰⁰ seconds exceeds the bracket budget and must return `NoConvergence`. An extreme hyperbolic flight can lose its transverse component to rounding. Require `OutOfRange` when the final orbital plane can no longer be resolved.
+At unit μ and radius, the tangential speed just below √2 can make the computed period unreliable. The test rejects that apparent one-period return. For an exactly parabolic state at (1, 0, 0) m with velocity (0, 1, 1) m/s and μ = 1 m³/s², 10¹⁰⁰ seconds exceeds the bracket budget and must return `NoConvergence`. The [design](design.md#failure-and-precision) lists the two other sources of this error, both at extreme scales. An extreme hyperbolic flight can lose its transverse component to rounding. Require `OutOfRange` when the final orbital plane can no longer be resolved.
 
 A tangential start at unit radius with μ = 1 and speed w < 1 starts at apoapsis. The opposite apsis has radius w²/(2−w²). At w = 2⁻⁷ check this radius and the opposite tangential velocity at half a period. After one additional revolution the accumulated time uncertainty exceeds the local phase limit. At w = 2⁻¹⁶ even the first half-period is unresolved. Both rejections must work for either time sign. Separately test a nonzero scaled duration and nonzero scaled coordinate components approaching underflow. A valid zero duration still preserves the exact initial state.
 
@@ -180,4 +274,6 @@ cargo package --locked --allow-dirty --list
 
 The [allocation target](../tests/allocations.rs) runs outside the standard test harness. Check the reported case count and all four counters. Allocation, zeroed allocation, growth and release each have a zero budget on the first and repeated numerical calls, including errors. Deliberate heap traffic must be observed in controls. A process-global Rust allocator observer cannot detect every native allocation or an allocation the optimizer eliminated. Inspect callees and ownership as well.
 
-The [benchmark](../benches/kernels.rs) times validated public calls separately from the allocation observer. It runs only in benchmark mode. Each case checks its outputs outside timing, warms up for four batches and measures 25 batches of 128 passes over 32 inputs. One mixed prediction includes a frame transformation, a field evaluation and propagation. Report the toolchain, build profile, CPU, input set, warm-up, sample and iteration counts. Compare multiple runs and the middle half of the batch averages. Dividing a batch time by its operation count estimates throughput. It cannot establish single-call tail latency.
+Each allocation case runs in its own child process. The target accepts name filters and common test options, so `cargo test --locked orbit` and `cargo test --locked -- --nocapture` work across all targets. A filter without a match reports `0 cases selected` and succeeds. `--list` prints the case names. An unsupported option still fails, as does a child started for an unknown case. A run without arguments also checks these rules and two controls, which allocate only in the first or only in the last window. Many propagation cases exist to reach one particular path or refusal of the solver. A solver change can lead a case around its path while the case still passes. Source coverage of this target alone shows the solver lines that no window observes, so measure it again after every such change. To prove that a case observes a path, insert a temporary allocation there in a disposable copy and require the case to fail. Assert the direction of motion only where the [design](design.md#where-the-radial-direction-is-certified) requires a certified sign.
+
+The [benchmark](../benches/kernels.rs) times validated public calls separately from the allocation observer. Only `cargo bench` runs the timing loops. `cargo test --locked --all-targets` checks every reference of the same workloads and times nothing. Each case checks its outputs outside timing, warms up for four batches and measures 25 batches of 128 passes over 32 inputs. One mixed prediction includes a frame transformation, a field evaluation and propagation. Report the toolchain, build profile, CPU, input set, warm-up, sample and iteration counts. Compare multiple runs and the middle half of the batch averages. Dividing a batch time by its operation count estimates throughput. It cannot establish single-call tail latency.

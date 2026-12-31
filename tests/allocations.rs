@@ -5,11 +5,12 @@ use astra_math::{gravity, kepler};
 use std::alloc::{GlobalAlloc, Layout, System, alloc, alloc_zeroed, dealloc, realloc};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::hint::black_box;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const REPEATS: usize = 16;
-const EXPECTED_CASES: usize = 76;
+const EXPECTED_CASES: usize = 130;
 
 struct CountingAllocator;
 
@@ -757,9 +758,12 @@ fn outbound_adjacent_anomalies(i: usize) {
     );
 }
 
-fn measure_arc(
+// Length, time and mu share one power of two, and velocity reverses with time.
+// Both changes are exact and keep the dimensionless arc.
+fn measure_scaled(
     i: usize,
     initial: kepler::InertialState,
+    mu: f64,
     seconds: f64,
 ) -> Result<kepler::InertialState, Error> {
     let (s, sign) = signed_scale(i);
@@ -767,10 +771,18 @@ fn measure_arc(
     value(|| {
         kepler::propagate(
             black_box(scaled),
-            black_box(s),
+            black_box(mu * s),
             black_box(seconds * s * sign),
         )
     })
+}
+
+fn measure_arc(
+    i: usize,
+    initial: kepler::InertialState,
+    seconds: f64,
+) -> Result<kepler::InertialState, Error> {
+    measure_scaled(i, initial, 1.0, seconds)
 }
 
 fn expect_state(actual: kepler::InertialState, position: Vector3, velocity: Vector3) {
@@ -788,11 +800,13 @@ fn expect_state(actual: kepler::InertialState, position: Vector3, velocity: Vect
     );
 }
 
+// Evaluates a * b - c * d without losing the difference of close products.
+fn determinant(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let rounded = c * d;
+    a.mul_add(b, -rounded) + (-c).mul_add(d, rounded)
+}
+
 fn expect_oblique_plane(initial: kepler::InertialState, out: kepler::InertialState, i: usize) {
-    fn determinant(a: f64, b: f64, c: f64, d: f64) -> f64 {
-        let rounded = c * d;
-        a.mul_add(b, -rounded) + (-c).mul_add(d, rounded)
-    }
     fn momentum(p: Vector3, u: Vector3) -> Vector3 {
         v(
             determinant(p.y, u.z, p.z, u.y),
@@ -991,6 +1005,813 @@ fn plane_threshold(i: usize, above: bool) {
     } else {
         assert_eq!(out, Err(Error::DegenerateOrbit));
     }
+}
+
+// An arc and its final state for the exact binary64 inputs. The states come
+// from the classical eccentric or hyperbolic anomaly with 150 decimal digits.
+struct Arc {
+    position: Vector3,
+    velocity: Vector3,
+    mu: f64,
+    seconds: f64,
+    final_position: Vector3,
+    final_velocity: Vector3,
+}
+
+impl Arc {
+    fn measure(&self, i: usize) -> Result<kepler::InertialState, Error> {
+        measure_scaled(
+            i,
+            orbit_state(self.position, self.velocity),
+            self.mu,
+            self.seconds,
+        )
+    }
+
+    fn check(&self, i: usize, relative: f64) {
+        let out = self.measure(i).expect("resolved arc");
+        self.check_state(i, relative, out);
+    }
+
+    fn check_state(&self, i: usize, relative: f64, out: kepler::InertialState) {
+        let initial = orbit_state(self.position, self.velocity);
+        let (s, sign) = signed_scale(i);
+        let (p, u) = (out.position.0, out.velocity.0);
+        for (actual, expected, quantity) in [
+            (p, self.final_position * s, "position"),
+            (u, self.final_velocity * sign, "velocity"),
+        ] {
+            expect_vector(actual, expected, relative * length(expected), quantity);
+        }
+        expect_oblique_plane(initial, out, i);
+        let potential = self.mu / length(self.position);
+        let speed_squared = length(self.velocity).powi(2);
+        let initial_energy = speed_squared / 2.0 - potential;
+        let final_energy = length(u).powi(2) / 2.0 - self.mu * s / length(p);
+        assert!(
+            (final_energy - initial_energy).abs() <= 1e-10 * potential.max(speed_squared),
+            "specific energy {initial_energy:e} -> {final_energy:e}"
+        );
+    }
+}
+
+const fn unit_arc(
+    velocity: Vector3,
+    seconds: f64,
+    final_position: Vector3,
+    final_velocity: Vector3,
+) -> Arc {
+    Arc {
+        position: v(1.0, 0.0, 0.0),
+        velocity,
+        mu: 1.0,
+        seconds,
+        final_position,
+        final_velocity,
+    }
+}
+
+fn expect_arc(i: usize, arc: &Arc, relative: f64) {
+    arc.check(i, relative);
+}
+
+// Checks the arcs in turn. Every one runs with both signs of time.
+fn expect_arcs(i: usize, arcs: &[Arc], relative: f64) {
+    arcs[(i / 2) % arcs.len()].check(i, relative);
+}
+
+#[derive(Clone, Copy)]
+enum RadialOutcome {
+    Outward,
+    Inward,
+    OutwardOrUnresolved,
+    InwardOrUnresolved,
+}
+use RadialOutcome::{Inward, InwardOrUnresolved, Outward, OutwardOrUnresolved};
+
+// Each expectation comes from the requested orbit at the exact input bits.
+// A vector tolerance alone can accept a state on the wrong side of an apsis.
+fn expect_direction(i: usize, arc: &Arc, expected: RadialOutcome) {
+    let out = match arc.measure(i) {
+        Err(Error::OutOfRange) if matches!(expected, OutwardOrUnresolved | InwardOrUnresolved) => {
+            return;
+        }
+        result => result.expect("resolved arc with a radial direction"),
+    };
+    arc.check_state(i, 1e-8, out);
+
+    let (scale, sign) = signed_scale(i);
+    let radial = returned_radial_product(out) * sign / scale;
+    let outward = matches!(expected, Outward | OutwardOrUnresolved);
+    assert!(
+        if outward { radial > 0.0 } else { radial < 0.0 },
+        "wrong radial direction: t={:016x}, product {radial:e}, expected outward {outward}",
+        arc.seconds.to_bits()
+    );
+}
+
+fn expect_directions<const N: usize>(i: usize, arcs: &[Arc; N], expected: [RadialOutcome; N]) {
+    let index = (i / 2) % N;
+    expect_direction(i, &arcs[index], expected[index]);
+}
+
+// Recover the cancellation residual of the products of the returned f64s.
+fn returned_radial_product(out: kepler::InertialState) -> f64 {
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let sum = a + b;
+        let rounded_b = sum - a;
+        (sum, (a - (sum - rounded_b)) + (b - rounded_b))
+    }
+
+    let (p, u) = (out.position.0, out.velocity.0);
+    let (x, y, z) = (p.x * u.x, p.y * u.y, p.z * u.z);
+    let (xy, xy_error) = two_sum(x, y);
+    let (dot, dot_error) = two_sum(xy, z);
+    dot + (xy_error
+        + dot_error
+        + p.x.mul_add(u.x, -x)
+        + p.y.mul_add(u.y, -y)
+        + p.z.mul_add(u.z, -z))
+}
+
+// A tangential start at the outer apsis returns after 10^4 and 10^6 periods.
+const FOLDED_OUTER_APSIS: [Arc; 2] = [
+    unit_arc(
+        v(0.0, 1.0 / 4096.0, 0.0),
+        f64::from_bits(0x40d5_b19a_9a90_7329),
+        v(1.0, -3.635_437_928_099_861e-16, 0.0),
+        v(1.489_075_375_349_703e-12, 1.0 / 4096.0, 0.0),
+    ),
+    unit_arc(
+        v(0.0, 1.0 / 4096.0, 0.0),
+        f64::from_bits(0x4140_f2c0_c8c0_d9f8),
+        v(1.0, -3.990_709_295_979_911e-14, 0.0),
+        v(1.634_594_527_633_371_5e-10, 1.0 / 4096.0, 0.0),
+    ),
+];
+
+// A radial start reaches either side of apoapsis after 29999.5 periods.
+const FOLDED_RADIAL_START: [Arc; 2] = [
+    unit_arc(
+        v(-1.0 / 512.0, 1.2, 0.0),
+        f64::from_bits(0x411b_7412_e368_119a),
+        v(-2.571_420_757_018_642_3, -0.013_696_753_586_931_107, 0.0),
+        v(0.002_485_588_258_666_645, -0.466_654_845_277_584_05, 0.0),
+    ),
+    unit_arc(
+        v(-1.0 / 512.0, 1.2, 0.0),
+        f64::from_bits(0x411b_7412_e368_919a),
+        v(-2.571_420_752_277_483_7, -0.013_697_643_660_410_777, 0.0),
+        v(0.002_485_876_705_190_145_6, -0.466_654_843_741_114_6, 0.0),
+    ),
+];
+
+// The last duration below 2^20 periods. The next one is above the limit.
+const BELOW_TURN_CAP: Arc = unit_arc(
+    v(0.0, 1.0 - 1.0 / 1024.0, 0.0),
+    f64::from_bits(0x4159_0f2f_f117_af46),
+    v(1.0, -8.896_124_966_294_19e-10, 0.0),
+    v(8.904_821_080_630_743e-10, 1.0 - 1.0 / 1024.0, 0.0),
+);
+
+fn elapsed_turn_cap(i: usize) {
+    if (i / 2).is_multiple_of(2) {
+        expect_direction(i, &BELOW_TURN_CAP, Outward);
+    } else {
+        let initial = orbit_state(BELOW_TURN_CAP.position, BELOW_TURN_CAP.velocity);
+        let above = BELOW_TURN_CAP.seconds.next_up();
+        refuse(i, initial, 1.0, above, Error::OutOfRange);
+    }
+}
+
+// Short arcs on elongated orbits from beyond the semi-major axis. The first
+// pair is within one representable duration of apoapsis. The neighbor pair
+// straddles the first arrival by four representable durations on each side.
+// The radius does not grow visibly, and the radial motion cancels.
+const SHORT_APSIS_ARRIVALS: [Arc; 2] = [
+    unit_arc(
+        v(1.0 / 67_108_864.0, 1.0 / 4096.0, 0.0),
+        f64::from_bits(0x3e50_0000_1000_0011),
+        v(1.0, 3.637_979_023_932_161e-12, 0.0),
+        v(
+            -8.881_784_737_425_917e-16,
+            0.000_244_140_624_999_999_97,
+            0.0,
+        ),
+    ),
+    unit_arc(
+        v(1.0 / 134_217_728.0, 0.0625, 0.0),
+        f64::from_bits(0x3e40_1010_1010_1010),
+        v(1.0, 4.674_874_100_030_637e-10, 0.0),
+        v(-2.921_796_312_519_11e-11, 0.0625, 0.0),
+    ),
+];
+
+const SHORT_APSIS_NEIGHBORS: [Arc; 2] = [
+    unit_arc(
+        v(1.0 / 67_108_864.0, 1.0 / 4096.0, 0.0),
+        f64::from_bits(0x3e50_0000_1000_000d),
+        v(1.0, 3.637_979_023_932_158e-12, 0.0),
+        v(
+            -8.881_784_605_077_019e-16,
+            0.000_244_140_624_999_999_97,
+            0.0,
+        ),
+    ),
+    unit_arc(
+        v(1.0 / 67_108_864.0, 1.0 / 4096.0, 0.0),
+        f64::from_bits(0x3e50_0000_1000_0015),
+        v(1.0, 3.637_979_023_932_164_4e-12, 0.0),
+        v(
+            -8.881_784_869_774_815e-16,
+            0.000_244_140_624_999_999_97,
+            0.0,
+        ),
+    ),
+];
+
+// Four representable durations on each side of a short apoapsis in an exact
+// tilted basis. Independently rounding all endpoint components loses the
+// outward sign, so reconstructing the returned radial product matters here.
+const DIRECTED_SHORT_APSIS: [Arc; 2] = [
+    Arc {
+        position: v(2.0, 1.0, 2.0),
+        velocity: v(
+            -0.062_499_970_197_677_61,
+            -0.124_999_985_098_838_8,
+            0.125_000_029_802_322_4,
+        ),
+        mu: 27.0,
+        seconds: f64::from_bits(0x3e50_1010_1010_100d),
+        final_position: v(
+            1.999_999_999_065_025_5,
+            0.999_999_998_130_050_5,
+            2.000_000_001_869_95,
+        ),
+        final_velocity: v(
+            -0.062_500_000_116_871_85,
+            -0.125_000_000_058_435_92,
+            0.124_999_999_883_128_13,
+        ),
+    },
+    Arc {
+        position: v(2.0, 1.0, 2.0),
+        velocity: v(
+            -0.062_499_970_197_677_61,
+            -0.124_999_985_098_838_8,
+            0.125_000_029_802_322_4,
+        ),
+        mu: 27.0,
+        seconds: f64::from_bits(0x3e50_1010_1010_1015),
+        final_position: v(
+            1.999_999_999_065_025_5,
+            0.999_999_998_130_050_5,
+            2.000_000_001_869_95,
+        ),
+        final_velocity: v(
+            -0.062_500_000_116_871_85,
+            -0.125_000_000_058_435_92,
+            0.124_999_999_883_128_13,
+        ),
+    },
+];
+
+// The exact starting dot is 2^-52 despite cancellation between order-one
+// products. Radial growth rounds away. The center and its adjacent durations
+// share the same nearest vectors, even though the last one ends inward.
+const CANCELLED_SHORT_CENTER: Arc = Arc {
+    position: v(1.0, 2.0, 2.0),
+    velocity: v(
+        f64::from_bits(0x3fff_ae14_7ae1_47ae),
+        f64::from_bits(0x3fef_ae14_7ae1_47af),
+        f64::from_bits(0xbfff_ae14_7ae1_47ae),
+    ),
+    mu: 27.0,
+    seconds: f64::from_bits(0x3cd6_5579_ecd8_b140),
+    final_position: v(
+        1.000_000_000_000_002_4,
+        2.000_000_000_000_001_3,
+        1.999_999_999_999_997_6,
+    ),
+    final_velocity: v(
+        1.979_999_999_999_998_6,
+        0.989_999_999_999_997_7,
+        -1.980_000_000_000_002_4,
+    ),
+};
+
+const CANCELLED_SHORT_APSIS: [Arc; 5] = [
+    CANCELLED_SHORT_CENTER,
+    Arc {
+        seconds: CANCELLED_SHORT_CENTER.seconds.next_down(),
+        ..CANCELLED_SHORT_CENTER
+    },
+    Arc {
+        seconds: CANCELLED_SHORT_CENTER.seconds.next_up(),
+        ..CANCELLED_SHORT_CENTER
+    },
+    Arc {
+        seconds: CANCELLED_SHORT_CENTER.seconds / 8.0,
+        final_position: v(1.000_000_000_000_000_2, 2.0, 1.999_999_999_999_999_8),
+        final_velocity: v(
+            1.979_999_999_999_999_8,
+            0.989_999_999_999_999_8,
+            -1.980_000_000_000_000_2,
+        ),
+        ..CANCELLED_SHORT_CENTER
+    },
+    Arc {
+        seconds: CANCELLED_SHORT_CENTER.seconds * 32.0,
+        final_position: v(
+            1.000_000_000_000_078_6,
+            2.000_000_000_000_039,
+            1.999_999_999_999_921_4,
+        ),
+        final_velocity: v(
+            1.979_999_999_999_960_2,
+            0.989_999_999_999_920_7,
+            -1.980_000_000_000_079_3,
+        ),
+        ..CANCELLED_SHORT_CENTER
+    },
+];
+
+// The radius has grown visibly, first without a cancellation of the radial
+// motion and then with one, close to the longest short arc.
+const SHORT_OUTWARD_ARC: Arc = unit_arc(
+    v(1.0 / 16_777_216.0, 1.0 / 4096.0, 0.0),
+    f64::from_bits(0x3e70_0000_0d50_ce36),
+    v(1.000_000_000_000_001_8, 1.455_191_595_020_948_7e-11, 0.0),
+    v(
+        -2.956_667_331_724_891_4e-15,
+        0.000_244_140_624_999_999_57,
+        0.0,
+    ),
+);
+
+const SHORT_OUTWARD_CANCELLATION: Arc = unit_arc(
+    v(0.23, 1.0 / 1_048_576.0, 0.0),
+    0.235_2,
+    v(1.027_163_827_080_348, 2.223_538_460_723_746e-7, 0.0),
+    v(0.003_010_983_883_739_64, 9.291_057_522_595_27e-7, 0.0),
+);
+
+// A tangential start moves inward, and nothing cancels.
+const SHORT_TANGENTIAL_ARC: Arc = unit_arc(
+    v(0.0, 1.0 / 1_048_576.0, 0.0),
+    1e-6,
+    v(0.999_999_999_999_5, 9.536_743_164_060_91e-13, 0.0),
+    v(-1.000_000_000_000_333_3e-6, 9.536_743_164_057_731e-7, 0.0),
+);
+
+// The two arcs turn while the change in radius is invisible. The ordinary
+// dimensionless durations are normal, but the power-of-two clock used to
+// certify the radial sign is subnormal in both cases.
+fn short_subnormal_clock(i: usize) {
+    let (length, velocity, mu, seconds) = [
+        (
+            1024.0,
+            v(4.172_013_236_029_621e-308, 1.5 / 4096.0, 0.0),
+            2304.0,
+            f64::from_bits(0x00aa_aaaa_aaaa_aaab),
+        ),
+        (
+            1.0,
+            v(3.270_858_377_047_223e-306, 112.0 / 4096.0, 0.0),
+            12_544.0,
+            f64::from_bits(0x0000_3000_0000_0000),
+        ),
+    ][(i / 2) % 2];
+    let initial = orbit_state(v(length, 0.0, 0.0), velocity);
+    refuse(i, initial, mu, seconds, Error::OutOfRange);
+}
+
+// A short, nearly circular arc with radius growth just above rounding. The
+// rounded endpoint vectors do not need a certified radial direction.
+const NEAR_CIRCULAR_SHORT_ARC: Arc = Arc {
+    position: v(
+        38_949_253.127_105_854,
+        -52_104_814.339_087_27,
+        7_572_810.420_681_618,
+    ),
+    velocity: v(
+        1_443.018_681_490_501_4,
+        812.947_841_597_220_8,
+        -1_828.383_753_132_785_2,
+    ),
+    mu: EARTH,
+    seconds: f64::from_bits(0x40b2_c2bb_c3b4_c463),
+    final_position: v(
+        45_206_293.294_190_906,
+        -47_371_355.719_695_754,
+        -1_284_195.473_965_532,
+    ),
+    final_velocity: v(
+        1_155.487_057_448_755_2,
+        1_152.824_961_368_574_8,
+        -1_849.869_867_185_808_5,
+    ),
+};
+
+// The same kind of start beyond a quarter of the time scale. The first arc falls
+// inward, the second one ends on its apoapsis.
+const LONG_OUTER_ARCS: [Arc; 2] = [
+    unit_arc(
+        v(-0.3, 1.0 / 1024.0, 0.0),
+        0.5,
+        v(0.702_432_674_472_522_6, 0.000_458_306_931_553_525_5, 0.0),
+        v(-0.968_115_557_653_209_2, 0.000_758_604_274_470_680_3, 0.0),
+    ),
+    unit_arc(
+        v(0.5, 1.0 / 1024.0, 0.0),
+        f64::from_bits(0x3fe3_220d_5c1f_fcc4),
+        v(1.142_857_152_588_401, 0.000_558_036_251_222_145_6, 0.0),
+        v(-4.172_328_082_729_156_6e-7, 0.000_854_491_976_496_975, 0.0),
+    ),
+];
+
+// An elongated ellipse, entered inside its semi-major axis but not near escape.
+const ELONGATED_INNER_ARRIVAL: Arc = unit_arc(
+    v(1.36, 0.22, 0.0),
+    f64::from_bits(0x4057_fc4d_07d6_4266),
+    v(18.681_937_867_857_428, 5.873_934_226_631_928_5, 0.0),
+    v(-0.003_369_505_074_795_867, 0.010_716_647_824_785_201, 0.0),
+);
+
+// A bound start is near escape if alpha = 2 - r v^2 / mu is at most 2^-8. This
+// one is a millionth above, and its represented duration ends on the apoapsis.
+const ABOVE_SIGN_LIMIT: Arc = unit_arc(
+    v(0.8, 1.164_514_382_089_697_5, 0.0),
+    f64::from_bits(0x40c9_21a8_207f_3c81),
+    v(-182.562_227_443_655_42, 477.618_810_926_258_3, 0.0),
+    v(
+        -0.002_127_354_177_631_651_3,
+        -0.000_813_147_448_017_836_1,
+        0.0,
+    ),
+);
+
+fn near_escape_limit(i: usize) {
+    if (i / 2).is_multiple_of(2) {
+        ABOVE_SIGN_LIMIT.check(i, 1e-8);
+    } else {
+        // A millionth below the limit the same arrival needs a radial sign, which
+        // the apoapsis does not have.
+        let initial = unit_start(0.8, 1.164_514_385_444_1);
+        let seconds = f64::from_bits(0x40c9_21ad_1178_2a16);
+        refuse(i, initial, 1.0, seconds, Error::OutOfRange);
+    }
+}
+
+// At the represented inputs alpha is below 2^-8, even though its raw
+// binary64 estimate is above it. The center is just before the apoapsis.
+const RADIAL_THRESHOLD: [Arc; 3] = [
+    Arc {
+        position: v(1.0, 0.0, 0.0),
+        velocity: v(0.607_178_120_764_328_4, 0.061_395_660_079_110_35, 0.2),
+        mu: 0.206_620_905_161_118_33,
+        seconds: f64::from_bits(0x40db_a4ec_3a3e_462f),
+        final_position: v(
+            403.624_290_599_236_8,
+            92.393_065_471_529_55,
+            300.975_884_459_839_73,
+        ),
+        final_velocity: v(
+            -0.000_251_369_385_240_509_24,
+            0.000_094_570_304_364_922_72,
+            0.000_308_068_369_142_267_6,
+        ),
+    },
+    Arc {
+        position: v(1.0, 0.0, 0.0),
+        velocity: v(0.607_178_120_764_328_4, 0.061_395_660_079_110_35, 0.2),
+        mu: 0.206_620_905_161_118_33,
+        seconds: f64::from_bits(0x40db_a4ec_3a42_77ed),
+        final_position: v(
+            403.624_290_598_985_45,
+            92.393_065_471_624_13,
+            300.975_884_460_147_8,
+        ),
+        final_velocity: v(
+            -0.000_251_369_385_862_253,
+            0.000_094_570_304_222_600_25,
+            0.000_308_068_368_678_643_65,
+        ),
+    },
+    Arc {
+        position: v(1.0, 0.0, 0.0),
+        velocity: v(0.607_178_120_764_328_4, 0.061_395_660_079_110_35, 0.2),
+        mu: 0.206_620_905_161_118_33,
+        seconds: f64::from_bits(0x40db_a4ec_3a46_a9ab),
+        final_position: v(
+            403.624_290_598_734_1,
+            92.393_065_471_718_7,
+            300.975_884_460_455_9,
+        ),
+        final_velocity: v(
+            -0.000_251_369_386_483_996_75,
+            0.000_094_570_304_080_277_76,
+            0.000_308_068_368_215_019_7,
+        ),
+    },
+];
+
+// A tangential start in a tilted basis, 1024 representable durations before and
+// after half a turn.
+const NEAR_ESCAPE_HALF_TURN: [Arc; 2] = [
+    Arc {
+        position: v(2.0, 1.0, 2.0),
+        velocity: v(-1447.0 / 1024.0, -1447.0 / 512.0, 1447.0 / 512.0),
+        mu: 27.0,
+        seconds: f64::from_bits(0x40d1_0aff_ee7e_4fa4),
+        final_position: v(
+            -1_252.652_707_149_275_6,
+            -626.326_353_574_650_4,
+            -1_252.652_707_149_250_3,
+        ),
+        final_velocity: v(
+            0.002_256_149_576_691_45,
+            0.004_512_299_153_411_378,
+            -0.004_512_299_153_439_856,
+        ),
+    },
+    Arc {
+        position: v(2.0, 1.0, 2.0),
+        velocity: v(-1447.0 / 1024.0, -1447.0 / 512.0, 1447.0 / 512.0),
+        mu: 27.0,
+        seconds: f64::from_bits(0x40d1_0aff_ee7e_57a4),
+        final_position: v(
+            -1_252.652_707_149_258_7,
+            -626.326_353_574_616_7,
+            -1_252.652_707_149_284,
+        ),
+        final_velocity: v(
+            0.002_256_149_576_729_435_3,
+            0.004_512_299_153_430_371,
+            -0.004_512_299_153_401_871,
+        ),
+    },
+];
+
+// An oblique start before and after its first and its second apoapsis.
+const NEAR_ESCAPE_ARRIVALS: [Arc; 4] = [
+    unit_arc(
+        v(0.8, 1.165, 0.0),
+        21_490.3,
+        v(-257.702_550_603_735_9, 672.345_975_762_558, 0.0),
+        v(
+            -0.001_510_794_650_610_989_3,
+            -0.000_579_052_462_261_264_6,
+            0.0,
+        ),
+    ),
+    unit_arc(
+        v(0.8, 1.165, 0.0),
+        21_490.31,
+        v(-257.702_565_711_647_94, 672.345_969_971_943_4, 0.0),
+        v(
+            -0.001_510_787_747_478_579_2,
+            -0.000_579_070_472_533_685_7,
+            0.0,
+        ),
+    ),
+    unit_arc(
+        v(0.8, 1.165, 0.0),
+        64_472.18,
+        v(-257.702_553_618_740_35, 672.345_974_606_972_8, 0.0),
+        v(
+            -0.001_510_793_272_992_672_8,
+            -0.000_579_056_056_467_541_9,
+            0.0,
+        ),
+    ),
+    unit_arc(
+        v(0.8, 1.165, 0.0),
+        64_472.19,
+        v(-257.702_568_726_638_56, 672.345_968_816_322_3, 0.0),
+        v(
+            -0.001_510_786_369_860_182,
+            -0.000_579_074_066_739_932_1,
+            0.0,
+        ),
+    ),
+];
+
+// The represented duration ends on the periapsis, which needs no sign.
+const NEAR_ESCAPE_PERIAPSIS: Arc = unit_arc(
+    v(-0.8, 1.165, 0.0),
+    f64::from_bits(0x3fe4_2b8a_47e6_19be),
+    v(0.243_104_268_838_462_92, 0.634_259_020_386_163_9, 0.0),
+    v(-1.601_510_788_653_709_4, 0.613_840_870_683_284_9, 0.0),
+);
+
+const EARTH: f64 = 3.986_004_355_07e14;
+const MOON: f64 = 4.902_800_118e12;
+
+// The exact binary64 time of an ordinary apoapsis, along the axes and in the
+// basis (2, 1, 2)/3 and (-1, -2, 2)/3, which leaves whole components.
+const APSIS_ARRIVALS: [Arc; 2] = [
+    Arc {
+        position: v(6_771_000.0, 0.0, 0.0),
+        velocity: v(100.0, 7_700.0, 0.0),
+        mu: EARTH,
+        seconds: f64::from_bits(0x409d_3dd3_f89a_ab41),
+        final_position: v(-3_322_410.862_051_066_5, 6_073_287.362_820_959, 0.0),
+        final_velocity: v(-6_607.257_884_378_332, -3_614.521_107_269_770_3, 0.0),
+    },
+    Arc {
+        position: v(4_514_000.0, 2_257_000.0, 4_514_000.0),
+        velocity: v(-2_500.0, -5_100.0, 5_200.0),
+        mu: EARTH,
+        seconds: f64::from_bits(0x409d_3dd3_f89a_ab41),
+        final_position: v(
+            -4_239_369.695_641_031,
+            -5_156_328.529_230_995,
+            1_833_917.667_179_928_6,
+        ),
+        final_velocity: v(
+            -3_199.998_220_495_631,
+            207.261_443_387_069_48,
+            -6_814.519_327_765_402,
+        ),
+    },
+];
+
+// The first and the second apoapsis of a slow and steep start from the lunar
+// surface, on an ellipse with an eccentricity of 0.9991.
+const STEEP_LUNAR_ARRIVALS: [Arc; 2] = [
+    Arc {
+        position: v(1_737_400.0, 0.0, 0.0),
+        velocity: v(50.0, 50.0, 0.0),
+        mu: MOON,
+        seconds: f64::from_bits(0x403e_d45c_bf1a_e36d),
+        final_position: v(1_738_169.941_309_967, 1_541.248_954_280_285, 0.0),
+        final_velocity: v(-0.044_315_719_463_971_9, 49.977_812_660_236_445, 0.0),
+    },
+    Arc {
+        position: v(1_737_400.0, 0.0, 0.0),
+        velocity: v(50.0, 50.0, 0.0),
+        mu: MOON,
+        seconds: f64::from_bits(0x40a2_36d8_994b_4f07),
+        final_position: v(1_738_169.941_309_967, 1_541.248_954_280_291_9, 0.0),
+        final_velocity: v(-0.044_315_719_464_191_65, 49.977_812_660_236_445, 0.0),
+    },
+];
+
+// More than half a period ahead, so a turn is removed before the periapsis.
+const PERIAPSIS_ARRIVAL: Arc = Arc {
+    position: v(7e6, 0.0, 0.0),
+    velocity: v(200.0, 7_500.0, 0.0),
+    mu: EARTH,
+    seconds: 3_951.123_044_738_137_7,
+    final_position: v(-2_818_050.318_348_855_2, -6_100_385.893_176_042, 0.0),
+    final_velocity: v(7_092.511_276_389_941, -3_276.358_907_504_729, 0.0),
+};
+
+// The time equation cancels 15-fold, and no representable anomaly meets the
+// ordinary root tolerance.
+const SLOW_LUNAR_FLYBY: Arc = Arc {
+    position: v(2e7, 0.0, 0.0),
+    velocity: v(-755.0, 235.0, 0.0),
+    mu: MOON,
+    seconds: 39_915.0,
+    final_position: v(1_272_635.533_260_343_1, -19_731_851.080_166_265, 0.0),
+    final_velocity: v(285.986_061_434_304_64, -741.008_993_210_362_6, 0.0),
+};
+
+// The squares of the speeds are subnormal.
+const SUBNORMAL_SQUARES: Arc = Arc {
+    position: v(1e10, 0.0, 0.0),
+    velocity: v(0.0, 1e-155, 0.0),
+    mu: 1e-300,
+    seconds: 1e165,
+    final_position: v(5_403_023_058.681_398, 8_414_709_848.078_964, 0.0),
+    final_velocity: v(-8.414_709_848_078_965e-156, 5.403_023_058_681_398e-156, 0.0),
+};
+
+// The circular angular rate is subnormal.
+const SUBNORMAL_RATE: Arc = Arc {
+    position: v(1e200, 0.0, 0.0),
+    velocity: v(0.0, 1e-110, 0.0),
+    mu: 1e-20,
+    seconds: 6.25e306,
+    final_position: v(9.999_998_046_875_063e199, 6.249_999_593_098_966_5e196, 0.0),
+    final_velocity: v(-6.249_999_593_098_966e-114, 9.999_998_046_875_063e-111, 0.0),
+};
+
+const OUTER_APSIS_NEXT_PERIOD: Arc = unit_arc(
+    v(0.0, 0.9, 0.0),
+    5.340_156_745_917_032,
+    v(0.876_162_564_143_748_5, 0.431_085_321_853_375_56, 0.0),
+    v(-0.490_525_316_456_581_3, 0.785_860_711_534_714, 0.0),
+);
+
+const TINY_ENERGY_TAIL: Arc = unit_arc(
+    v(1.0 / 274_877_906_944.0, 1.0, 1.0),
+    1e13,
+    v(
+        -766_309_429.393_553_6,
+        39_148.679_148_418_92,
+        39_148.679_148_418_92,
+    ),
+    v(
+        -5.108_729_549_290_363e-5,
+        1.304_956_067_947_041_2e-9,
+        1.304_956_067_947_041_2e-9,
+    ),
+);
+
+// A radial speed of 1e-14 moves the apoapsis of this near circle by 1e-6 s.
+const SHIFTED_APOAPSIS: Arc = unit_arc(
+    v(1e-14, 1.000_000_005, 0.0),
+    3.141_591_9,
+    v(-1.000_000_019_999_679_5, 8.007_137_115_702_404e-7, 0.0),
+    v(-8.007_136_815_523_979e-7, -0.999_999_984_999_679_6, 0.0),
+);
+
+const UNRESOLVED_ECCENTRICITY: Arc = unit_arc(
+    v(0.0, 1.0 + 4.0 * f64::EPSILON, 0.0),
+    2.0,
+    v(-0.416_146_836_547_141_5, 0.909_297_426_825_684_8, 0.0),
+    v(-0.909_297_426_825_681_7, -0.416_146_836_547_138_35, 0.0),
+);
+
+fn whole_period_identity(i: usize) {
+    let (s, sign) = signed_scale(i);
+    let circle = orbit_state(v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+    let out = measure_arc(i, circle, TAU).expect("resolved whole period");
+    check_identity(
+        out,
+        orbit_state(circle.position.0 * s, circle.velocity.0 * sign),
+    );
+}
+
+fn circular_chain(i: usize) {
+    // A circle in the basis of the tilted apsis arrival. Every result starts
+    // the next step, so rounding makes the orbit pass turning points.
+    const STEPS: usize = 2_400;
+    const THIRD_OF_SPEED: f64 = 2_557.532_862_606_173;
+    let (s, sign) = signed_scale(i);
+    let radius = 6_771_000.0 * s;
+    let initial = orbit_state(
+        v(4_514_000.0, 2_257_000.0, 4_514_000.0) * s,
+        v(-1.0, -2.0, 2.0) * (THIRD_OF_SPEED * sign),
+    );
+    let (mu, step) = (EARTH * s, sign * s / 60.0);
+    let out = value(|| {
+        let mut state = black_box(initial);
+        for _ in 0..STEPS {
+            state = kepler::propagate(state, black_box(mu), black_box(step))?;
+        }
+        Ok::<_, Error>(state)
+    })
+    .expect("every step of a circular chain");
+    let (p, u) = (out.position.0, out.velocity.0);
+    // One arc over the exact sum of the represented steps.
+    for (actual, expected, quantity) in [
+        (
+            p,
+            v(
+                4_407_097.571_318_559,
+                2_050_149.352_191_366_3,
+                4_713_896.438_254_385,
+            ) * s,
+            "position",
+        ),
+        (
+            u,
+            v(
+                -2_786.673_425_200_913_2,
+                -5_225.695_904_722_29,
+                4_878.044_959_042_753,
+            ) * sign,
+            "velocity",
+        ),
+    ] {
+        expect_vector(actual, expected, 1e-10 * length(expected), quantity);
+    }
+    // The drift of each invariant stays within four roundings per step.
+    let limit = 4.0 * f64::EPSILON * (STEPS + 2) as f64;
+    let energy = |p: Vector3, u: Vector3| u.dot(u) / 2.0 - mu / length(p);
+    let before = energy(initial.position.0, initial.velocity.0);
+    let h0 = initial.position.0.cross(initial.velocity.0);
+    expect_vector(p.cross(u), h0, limit * length(h0), "angular momentum");
+    assert!((length(p) / radius - 1.0).abs() <= limit, "radius drift");
+    assert!((energy(p, u) / before - 1.0).abs() <= limit, "energy drift");
+}
+
+fn unit_start(radial: f64, transverse: f64) -> kepler::InertialState {
+    orbit_state(v(1.0, 0.0, 0.0), v(radial, transverse, 0.0))
+}
+
+fn refuse(i: usize, initial: kepler::InertialState, mu: f64, seconds: f64, error: Error) {
+    assert_eq!(measure_scaled(i, initial, mu, seconds), Err(error));
+}
+
+// Refuses the first or second arc in turn, from unit radius with unit mu.
+fn refuse_either(i: usize, arcs: [([f64; 2], f64); 2], error: Error) {
+    let ([radial, transverse], seconds) = arcs[(i / 2) % 2];
+    refuse(i, unit_start(radial, transverse), 1.0, seconds, error);
 }
 
 type Case = (&'static str, fn(usize));
@@ -1292,62 +2113,572 @@ const CASES: &[Case] = &[
     }),
     ("plane-threshold-below", |i| plane_threshold(i, false)),
     ("plane-threshold-above", |i| plane_threshold(i, true)),
+    ("folded-outer-apsis", |i| {
+        expect_directions(i, &FOLDED_OUTER_APSIS, [Outward, Outward])
+    }),
+    ("folded-radial-start", |i| {
+        expect_directions(i, &FOLDED_RADIAL_START, [Outward, Inward])
+    }),
+    ("elapsed-turn-cap", elapsed_turn_cap),
+    ("short-apsis-neighbors", |i| {
+        expect_directions(i, &SHORT_APSIS_NEIGHBORS, [Outward, Inward])
+    }),
+    ("short-apsis-oblique", |i| {
+        expect_directions(i, &DIRECTED_SHORT_APSIS, [Outward, Inward])
+    }),
+    ("short-apsis-cancelled-start", |i| {
+        expect_directions(
+            i,
+            &CANCELLED_SHORT_APSIS,
+            [
+                OutwardOrUnresolved,
+                OutwardOrUnresolved,
+                InwardOrUnresolved,
+                Outward,
+                Inward,
+            ],
+        )
+    }),
+    ("short-apsis-arrival", |i| {
+        expect_directions(
+            i,
+            &SHORT_APSIS_ARRIVALS,
+            [InwardOrUnresolved, OutwardOrUnresolved],
+        )
+    }),
+    ("ordinary-apsis-arrival", |i| {
+        expect_arcs(i, &APSIS_ARRIVALS, 1e-10)
+    }),
+    ("steep-lunar-arrival", |i| {
+        expect_arcs(i, &STEEP_LUNAR_ARRIVALS, 1e-10)
+    }),
+    ("elongated-inner-arrival", |i| {
+        expect_arc(i, &ELONGATED_INNER_ARRIVAL, 1e-10)
+    }),
+    ("periapsis-after-half-period", |i| {
+        expect_arc(i, &PERIAPSIS_ARRIVAL, 1e-10)
+    }),
+    ("rounding-limited-root", |i| {
+        expect_arc(i, &SLOW_LUNAR_FLYBY, 1e-10)
+    }),
+    ("circular-chain", circular_chain),
+    ("whole-period-identity", whole_period_identity),
+    ("subnormal-squares", |i| {
+        expect_arc(i, &SUBNORMAL_SQUARES, 1e-8)
+    }),
+    ("subnormal-rate", |i| expect_arc(i, &SUBNORMAL_RATE, 1e-8)),
+    ("outer-apsis-next-period", |i| {
+        expect_arc(i, &OUTER_APSIS_NEXT_PERIOD, 1e-8)
+    }),
+    ("tiny-energy-tail", |i| {
+        expect_arc(i, &TINY_ENERGY_TAIL, 1e-8)
+    }),
+    ("shifted-apoapsis", |i| {
+        expect_arc(i, &SHIFTED_APOAPSIS, 1e-8)
+    }),
+    ("unresolved-eccentricity", |i| {
+        expect_arc(i, &UNRESOLVED_ECCENTRICITY, 1e-8)
+    }),
+    ("short-tangential-arc", |i| {
+        expect_arc(i, &SHORT_TANGENTIAL_ARC, 1e-8)
+    }),
+    ("short-outward-arc", |i| {
+        expect_arc(i, &SHORT_OUTWARD_ARC, 1e-8)
+    }),
+    ("short-outward-cancellation", |i| {
+        expect_arc(i, &SHORT_OUTWARD_CANCELLATION, 1e-8)
+    }),
+    ("short-subnormal-clock", short_subnormal_clock),
+    ("short-near-circular", |i| {
+        expect_arc(i, &NEAR_CIRCULAR_SHORT_ARC, 1e-10)
+    }),
+    ("long-outer-arc", |i| {
+        expect_arcs(i, &LONG_OUTER_ARCS, 1e-10)
+    }),
+    ("near-escape-limit", near_escape_limit),
+    ("radial-threshold", |i| {
+        expect_directions(i, &RADIAL_THRESHOLD, [Outward, OutwardOrUnresolved, Inward])
+    }),
+    ("near-escape-half-turn", |i| {
+        expect_directions(i, &NEAR_ESCAPE_HALF_TURN, [Outward, Inward])
+    }),
+    ("near-escape-arrival", |i| {
+        expect_directions(i, &NEAR_ESCAPE_ARRIVALS, [Outward, Inward, Outward, Inward])
+    }),
+    ("near-escape-periapsis", |i| {
+        expect_arc(i, &NEAR_ESCAPE_PERIAPSIS, 1e-10)
+    }),
+    // The exact orbit of each refusal below exceeds a documented limit. First
+    // the scales: speed, one component, energy and duration.
+    ("refuse-speed-scale", |i| {
+        let initial = orbit_state(v(1e300, 0.0, 0.0), v(0.0, 1e-10, 0.0));
+        refuse(i, initial, 1e-320, 1.0, Error::OutOfRange);
+    }),
+    ("refuse-velocity-component", |i| {
+        refuse(i, unit_start(1e-310, 1.0), 1.0, 1.0, Error::OutOfRange)
+    }),
+    ("refuse-energy", |i| {
+        refuse(i, unit_start(0.0, 1e155), 1.0, 1.0, Error::OutOfRange)
+    }),
+    ("refuse-duration", |i| {
+        let initial = orbit_state(v(1e172, 0.0, 0.0), v(0.0, 1e-140, 0.0));
+        refuse(i, initial, 1e-108, 1e-150, Error::OutOfRange);
+    }),
+    ("refuse-rest", |i| {
+        refuse(i, unit_start(0.0, 0.0), 1.0, 1.0, Error::DegenerateOrbit)
+    }),
+    // 5e-15 turns before half a turn, inside the allowance for the energy.
+    ("refuse-elapsed-half-turn", |i| {
+        unresolved_half_period(i, 0x46b1_c583_f018_e639)
+    }),
+    // The energy is -1e-47, below what the paired arithmetic resolves.
+    ("refuse-energy-sign", |i| {
+        let transverse = f64::EPSILON / 2.0_f64.sqrt();
+        let initial = orbit_state(
+            v(1.0, 2.0_f64.powi(-26), 0.0),
+            v(1.0, 1.0 - f64::EPSILON / 2.0, transverse),
+        );
+        refuse(i, initial, 1.0, 1e55, Error::OutOfRange);
+    }),
+    // The next arrivals start near escape and need a radial sign. A tiny radial
+    // speed moves the turning point onto the represented duration.
+    ("refuse-apoapsis-direction", |i| {
+        let [radial, transverse] = [0x3cda_4fc6_3550_49e1, 0x3ff6_9b97_f29e_d60d];
+        let initial = unit_start(f64::from_bits(radial), f64::from_bits(transverse));
+        let seconds = f64::from_bits(0x40ce_096e_3bf4_b866);
+        refuse(i, initial, 1.0, seconds, Error::OutOfRange);
+    }),
+    // After one period, and from a start whose energy needs refinement.
+    ("refuse-near-escape-arrival", |i| {
+        let arcs = [
+            ([0.8, 1.165], f64::from_bits(0x40ef_7b05_f960_9c70)),
+            ([0.0, 1.414_04], f64::from_bits(0x4111_a174_35a3_a4af)),
+        ];
+        refuse_either(i, arcs, Error::OutOfRange);
+    }),
+    // The sign is resolved here, but the nearest representable final vectors are
+    // exactly perpendicular.
+    ("refuse-output-direction", |i| {
+        let (speed, time_bits) = if (i / 2).is_multiple_of(2) {
+            (370_391.0 / 262_144.0, 0x40cc_0ddb_42c6_8cea)
+        } else {
+            (370_395.0 / 262_144.0, 0x40cc_8fbe_94a9_9df0)
+        };
+        let initial = orbit_state(v(2.0, 1.0, 2.0), v(-1.0, -2.0, 2.0) * speed);
+        let seconds = f64::from_bits(time_bits);
+        refuse(i, initial, 27.0, seconds, Error::OutOfRange);
+    }),
+    ("refuse-apoapsis-velocity", |i| {
+        refuse(i, phase_initial(36), 1.0, 6.047_3e39, Error::OutOfRange)
+    }),
+    // Rounding any one input moves the exact final velocity by 4e-5.
+    ("refuse-folded-velocity", |i| {
+        let [radial, transverse] = [0x3ff6_a075_9c13_0163, 0x3e52_9e39_140e_8ffe];
+        let initial = unit_start(f64::from_bits(radial), f64::from_bits(transverse));
+        let seconds = f64::from_bits(0x415f_26d0_a930_da72);
+        refuse(i, initial, 1.0, seconds, Error::OutOfRange);
+    }),
+    // The radial motion of two short arcs cancels. Rounding one input moves the
+    // exact final velocity by more than 1%.
+    ("refuse-short-velocity", |i| {
+        let (tiny, small) = (2.0_f64.powi(-27), 2.0_f64.powi(-3));
+        let transverse = 2.0_f64.powi(-45);
+        let arcs = [
+            ([tiny, tiny * transverse], tiny),
+            (
+                [small, small * transverse],
+                f64::from_bits(0x3fc0_2b11_fd2c_4af0),
+            ),
+        ];
+        refuse_either(i, arcs, Error::OutOfRange);
+    }),
+    // One computed period at alpha = 0.002, uncertain by 5e-7.
+    ("refuse-whole-period", |i| {
+        let initial = unit_start(0.0, f64::from_bits(0x3ff6_9db8_c27d_2778));
+        refuse(i, initial, 1.0, 70_248.147_310_407_16, Error::OutOfRange);
+    }),
+    // Four periods above the limit of 2^20.
+    ("refuse-turn-count", |i| {
+        let seconds = 1_048_580.0 * TAU * 8.0_f64.sqrt();
+        refuse(
+            i,
+            unit_start(0.0, 1.5_f64.sqrt()),
+            1.0,
+            seconds,
+            Error::OutOfRange,
+        );
+    }),
+    // The search overflows on the way to a root that loses its plane.
+    ("refuse-overflowed-trial", |i| {
+        let arcs = [([0.0, 3.0_f64.sqrt()], 1e250), ([-2.0, 1.0], 1e250)];
+        refuse_either(i, arcs, Error::OutOfRange);
+    }),
+    ("refuse-inbound-energy", |i| {
+        refuse(i, unit_start(-100.0, 0.001), 1.0, 1e301, Error::OutOfRange)
+    }),
+    // The search cannot represent these three roots. The exponential overflows,
+    // then the radius ratio, and the squared anomaly keeps only 11 digits.
+    ("refuse-exponential-range", |i| {
+        refuse(i, unit_start(-2.0, 1.0), 1.0, 1e307, Error::NoConvergence)
+    }),
+    ("refuse-radius-range", |i| {
+        let initial = orbit_state(v(0.0625, 0.0, 0.0), v(0.0, 1.8, 0.0));
+        refuse(i, initial, 0.0625, 1.062_5e307, Error::NoConvergence);
+    }),
+    ("refuse-underflowing-root", |i| {
+        refuse(
+            i,
+            unit_start(1e154, 1e140),
+            1.0,
+            5e-157,
+            Error::NoConvergence,
+        )
+    }),
+    // The clock is uncertain by five times the limit at a radius of 4.5e-6.
+    ("refuse-rounding-limited-root", |i| {
+        let arcs = [
+            (
+                [0xc000_abac_589b_b932, 0x3f68_a4c8_cd19_cd7d].map(f64::from_bits),
+                f64::from_bits(0x3fd7_6ef7_f846_7206),
+            ),
+            (
+                [0xc001_669a_3e1f_ed02, 0x3f68_9c62_272a_a429].map(f64::from_bits),
+                f64::from_bits(0x3fd6_bbc7_eeaf_9e4d),
+            ),
+        ];
+        refuse_either(i, arcs, Error::OutOfRange);
+    }),
+    // Plunges that end at a periapsis below 1e-9 of the starting radius.
+    ("refuse-vanishing-radius", |i| {
+        let arcs = [
+            ([-2.2, 1e-9], f64::from_bits(0x3fd6_8ca3_7a93_f6ef)),
+            ([-0.55, 1e-9], f64::from_bits(0x3fe7_872f_dc2d_ae79)),
+        ];
+        refuse_either(i, arcs, Error::OutOfRange);
+    }),
+    ("refuse-bound-plunge", |i| {
+        let seconds = f64::from_bits(0x3fde_5a55_edb9_c3ad);
+        refuse(i, unit_start(-1.4, 1e-9), 1.0, seconds, Error::OutOfRange);
+    }),
 ];
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    if let Some(name) = args.next() {
-        assert!(args.next().is_none(), "expected one case name");
-        let (_, run) = CASES
-            .iter()
-            .find(|(case, _)| *case == name)
-            .expect("unknown case");
-        for i in 0..=REPEATS {
-            let before = WINDOWS.load(Relaxed);
-            run(i);
+// The parent starts a measured child with this option and one exact case name.
+// Filters are positional arguments, so no filter can start a child.
+const MEASURE: &str = "--measure-case";
+
+// Adds two cases that allocate on purpose, one only in the first window and one
+// only in the last. Nothing but the checks of the runner uses this option.
+const WITH_CONTROLS: &str = "--with-allocating-controls";
+const CONTROLS: [Case; 2] = [
+    ("control-first-window", |i| allocate_if(i == 0)),
+    ("control-last-window", |i| allocate_if(i == REPEATS)),
+];
+
+fn allocate_if(condition: bool) {
+    value(|| black_box(condition).then(|| *black_box(Box::new(black_box(1_u64)))));
+}
+
+// Marks a run started by `check_runner`, which must not check itself again.
+const NESTED: &str = "ALLOCATIONS_NESTED_RUN";
+
+fn run_child(name: &str) {
+    let (_, run) = CASES
+        .iter()
+        .chain(&CONTROLS)
+        .find(|(case, _)| *case == name)
+        .expect("unknown case");
+    for i in 0..=REPEATS {
+        let before = WINDOWS.load(Relaxed);
+        run(i);
+        assert!(
+            WINDOWS.load(Relaxed) > before,
+            "no measured window for {name} input {i}"
+        );
+    }
+    prove_observer();
+    let windows = WINDOWS.load(Relaxed);
+    let counts = MEASURED_COUNTS.each_ref().map(|count| count.load(Relaxed));
+    println!(
+        "{name} windows={windows} first=1 repeats={REPEATS} [alloc, alloc_zeroed, realloc, dealloc]={counts:?}"
+    );
+}
+
+fn measure_in_child(executable: &Path, name: &str) -> String {
+    let output = Command::new(executable)
+        .args([MEASURE, name])
+        .output()
+        .expect("spawn allocation test");
+    assert!(
+        output.status.success(),
+        "{name} failed: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8_lossy(&output.stdout);
+    let report = report.trim_end();
+    assert!(
+        report.starts_with(&format!("{name} windows=")),
+        "missing measurement report for {name}"
+    );
+    report.to_owned()
+}
+
+// Cargo forwards the same arguments to every test target, so they follow
+// libtest here. Cases run one at a time, stop at the first failure and always
+// print their reports. The options for threads, color and output change nothing.
+#[derive(Default)]
+struct Options {
+    filters: Vec<String>,
+    skips: Vec<String>,
+    exact: bool,
+    ignored: bool,
+    list: bool,
+    quiet: bool,
+    controls: bool,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut options = Self::default();
+        while let Some(arg) = args.next() {
+            let (name, inline) = match arg.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (arg.as_str(), None),
+            };
+            match (name, &inline) {
+                ("--", None) => options.filters.extend(args.by_ref()),
+                ("--exact", None) => options.exact = true,
+                ("--ignored", None) => options.ignored = true,
+                ("--list", None) => options.list = true,
+                ("-q" | "--quiet", None) => options.quiet = true,
+                (WITH_CONTROLS, None) => options.controls = true,
+                (
+                    "--nocapture" | "--no-capture" | "--show-output" | "--include-ignored"
+                    | "--fail-fast",
+                    None,
+                ) => {}
+                ("--color" | "--test-threads" | "--skip", _) => {
+                    let value = inline
+                        .or_else(|| args.next())
+                        .ok_or_else(|| format!("missing value for {name}"))?;
+                    if name == "--skip" {
+                        options.skips.push(value);
+                    }
+                }
+                _ if arg.starts_with('-') => return Err(format!("unsupported option {arg}")),
+                _ => options.filters.push(arg),
+            }
+        }
+        Ok(options)
+    }
+
+    fn selects(&self, name: &str) -> bool {
+        let matches = |pattern: &String| {
+            if self.exact {
+                name == pattern
+            } else {
+                name.contains(pattern.as_str())
+            }
+        };
+        // No case is marked as ignored, so `--ignored` selects none.
+        !self.ignored
+            && (self.filters.is_empty() || self.filters.iter().any(matches))
+            && !self.skips.iter().any(matches)
+    }
+}
+
+fn count(number: usize, noun: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {noun}{plural}")
+}
+
+fn summary(selected: usize, filtered_out: usize) -> String {
+    let mut line = if selected == 0 {
+        "0 cases selected".to_owned()
+    } else {
+        format!(
+            "{} passed, all four counters proved in each child",
+            count(selected, "case")
+        )
+    };
+    if filtered_out > 0 {
+        line += &format!(", {filtered_out} filtered out");
+    }
+    line
+}
+
+// Starts this executable with the arguments that Cargo would forward and checks
+// the exit code, the measured cases and the output of every run.
+fn check_runner(executable: &Path) {
+    let invoke = |args: &[&str]| {
+        let output = Command::new(executable)
+            .args(args)
+            .env(NESTED, "1")
+            .output()
+            .expect("spawn allocation runner");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (
+            output.status.code(),
+            text(&output.stdout),
+            text(&output.stderr),
+        )
+    };
+    let mut checks = 0;
+
+    // The wording of the last line is part of the output.
+    assert_eq!(
+        summary(2, 0),
+        "2 cases passed, all four counters proved in each child"
+    );
+    assert_eq!(summary(0, 3), "0 cases selected, 3 filtered out");
+
+    let all: Vec<_> = CASES.iter().map(|(name, _)| *name).collect();
+    let both = ["plane-threshold-below", "plane-threshold-above"];
+    let above = &both[1..];
+    let selections: &[(&[&str], &[&str])] = &[
+        (&[], &all),
+        // Read as a filter, this option alone would skip every measurement.
+        (&["--nocapture"], &all),
+        (&["plane-threshold"], &both),
+        (&["threshold-above", "threshold-below"], &both),
+        (&["plane-threshold", "--skip", "below"], above),
+        (&["--exact", "plane-threshold-above"], above),
+        (&["--exact", "plane-threshold"], &[]),
+        (&["no-such-case"], &[]),
+        (&["--ignored"], &[]),
+        // Neither the controls nor the child option are reachable by a filter.
+        (&["control-"], &[]),
+        (&["--", MEASURE], &[]),
+    ];
+    for &(args, expected) in selections {
+        let (code, stdout, stderr) = invoke(args);
+        assert_eq!(code, Some(0), "{args:?}\n{stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        let (last, reports) = lines.split_last().expect("runner summary");
+        assert_eq!(
+            *last,
+            summary(expected.len(), all.len() - expected.len()),
+            "{args:?}"
+        );
+        assert_eq!(reports.len(), expected.len(), "{args:?}\n{stdout}");
+        for (report, name) in reports.iter().zip(expected) {
             assert!(
-                WINDOWS.load(Relaxed) > before,
-                "no measured window for {name} input {i}"
+                report.starts_with(&format!("{name} windows="))
+                    && report.ends_with("=[0, 0, 0, 0]"),
+                "{args:?}: expected {name}, got {report}"
             );
         }
-        prove_observer();
-        let windows = WINDOWS.load(Relaxed);
-        let counts = MEASURED_COUNTS.each_ref().map(|count| count.load(Relaxed));
-        println!(
-            "{name} windows={windows} first=1 repeats={REPEATS} [alloc, alloc_zeroed, realloc, dealloc]={counts:?}"
+        checks += 1;
+    }
+
+    let list = |names: &[&str]| {
+        let lines: String = names.iter().map(|name| format!("{name}: test\n")).collect();
+        format!("{lines}\n{} tests, 0 benchmarks\n", names.len())
+    };
+    let outputs: &[(&[&str], String)] = &[
+        (&["--list", "plane-threshold"], list(&both)),
+        // These options neither select cases nor leave their values as filters.
+        (
+            &[
+                "--list",
+                "--no-capture",
+                "--show-output",
+                "--include-ignored",
+                "--fail-fast",
+                "--color",
+                "never",
+                "--test-threads=1",
+            ],
+            list(&all),
+        ),
+        (
+            &["--quiet", "plane-threshold"],
+            summary(both.len(), all.len() - both.len()) + "\n",
+        ),
+    ];
+    for (args, expected) in outputs {
+        let (code, stdout, stderr) = invoke(args);
+        assert_eq!(code, Some(0), "{args:?}\n{stderr}");
+        assert_eq!(stdout, *expected, "{args:?}");
+        checks += 1;
+    }
+
+    let failures: &[(&[&str], &str)] = &[
+        // A child needs one exact, known name and nothing else.
+        (&[MEASURE, "plane-threshold"], "unknown case"),
+        (&[MEASURE], "unsupported option"),
+        (&[MEASURE, both[0], "--nocapture"], "unsupported option"),
+        // One allocation and its release fail the run, also after a passing
+        // case. The first and the last window are each enough on their own.
+        (&[WITH_CONTROLS, both[0], "control-first"], "[1, 0, 0, 1]"),
+        (&[WITH_CONTROLS, both[0], "control-last"], "[1, 0, 0, 1]"),
+        (
+            &[WITH_CONTROLS, "--nocapture", "control-first"],
+            "[1, 0, 0, 1]",
+        ),
+        (
+            &[WITH_CONTROLS, "--nocapture", "control-last"],
+            "[1, 0, 0, 1]",
+        ),
+    ];
+    for &(args, message) in failures {
+        let (code, stdout, stderr) = invoke(args);
+        assert_eq!(code, Some(101), "{args:?}\n{stdout}{stderr}");
+        assert!(
+            stderr.contains(message) && !stdout.contains(" passed"),
+            "{args:?}: expected {message}\n{stdout}{stderr}"
         );
-        return;
+        checks += 1;
+    }
+    eprintln!("{checks} runner checks passed");
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [option, name] = args.as_slice()
+        && option == MEASURE
+    {
+        return run_child(name);
     }
 
     assert_eq!(CASES.len(), EXPECTED_CASES, "allocation case missing");
     for (i, (name, _)) in CASES.iter().enumerate() {
         assert!(
-            CASES[..i].iter().all(|(other, _)| other != name),
+            CASES[..i]
+                .iter()
+                .chain(&CONTROLS)
+                .all(|(other, _)| other != name),
             "duplicate allocation case {name}"
         );
     }
-    let executable = std::env::current_exe().expect("resolve test executable");
-    for (name, _) in CASES {
-        let output = Command::new(&executable)
-            .arg(name)
-            .output()
-            .expect("spawn allocation test");
-        assert!(
-            output.status.success(),
-            "{name} failed: {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let report = String::from_utf8_lossy(&output.stdout);
-        let report = report.trim_end();
-        assert!(
-            report.starts_with(&format!("{name} windows=")),
-            "missing measurement report for {name}"
-        );
-        println!("{report}");
+    let check_itself = args.is_empty() && std::env::var_os(NESTED).is_none();
+    let options = Options::parse(args.into_iter()).unwrap_or_else(|error| panic!("{error}"));
+    let (selected, filtered_out): (Vec<_>, Vec<_>) = CASES
+        .iter()
+        .chain(CONTROLS.iter().filter(|_| options.controls))
+        .map(|(name, _)| *name)
+        .partition(|name| options.selects(name));
+
+    if options.list {
+        for name in &selected {
+            println!("{name}: test");
+        }
+        if !options.quiet {
+            let gap = if selected.is_empty() { "" } else { "\n" };
+            println!("{gap}{}, 0 benchmarks", count(selected.len(), "test"));
+        }
+        return;
     }
-    println!(
-        "{} cases passed, all four counters proved in each child",
-        CASES.len()
-    );
+
+    let executable = std::env::current_exe().expect("resolve test executable");
+    for name in &selected {
+        let report = measure_in_child(&executable, name);
+        if !options.quiet {
+            println!("{report}");
+        }
+    }
+    if check_itself {
+        check_runner(&executable);
+    }
+    println!("{}", summary(selected.len(), filtered_out.len()));
 }

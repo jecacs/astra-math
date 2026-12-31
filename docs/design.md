@@ -85,7 +85,22 @@ r = L [(1−G₂)q + (G₁ + σG₂)u]
 v = V [−G₁ q/ρ + (1−G₂/ρ)u]
 ```
 
-For velocity, evaluating the second coefficient as (1 + σG₁ − αG₂)/ρ avoids cancellation near escape. The series near zero avoids subtracting nearly equal trigonometric values. The equivalent trigonometric or hyperbolic functions handle larger arguments. The time equation uses a bracket and Newton steps with bisection fallback. The series uses at most 20 terms when |z| ≤ 4. Search takes at most 64 bracket doublings followed by at most 96 safeguarded iterations. With ε = f64::EPSILON, the time residual must be at most 8ε times the absolute scaled time. The anomaly correction must fit within 8ε times the anomaly magnitude. If two adjacent floats bracket the root, the signed bracket width can certify the correction bound. The selected endpoint must still pass the residual test. Unresolved radii, non-finite arithmetic and budget exhaustion cannot silently return an iterate. The [test guide](tdd.md) gives independent direct states on both sides of escape.
+For velocity, evaluating the second coefficient as (1 + σG₁ − αG₂)/ρ avoids cancellation near escape. The series near zero avoids subtracting nearly equal trigonometric values. The equivalent trigonometric or hyperbolic functions handle larger arguments. The time equation uses a bracket and Newton steps with bisection fallback. The series uses at most 20 terms when |z| ≤ 4. Search takes at most 64 bracket doublings followed by at most 96 safeguarded iterations. With ε = f64::EPSILON, the time residual must be at most 8ε times the absolute scaled time. The anomaly correction must fit within 8ε times the anomaly magnitude. If two adjacent floats bracket the root, the signed bracket width can certify the correction bound. The selected endpoint must still pass a residual test, either this one or the [rounding bound](#roots-limited-by-rounding) below. Unresolved radii, non-finite arithmetic and budget exhaustion cannot silently return an iterate. The [test guide](tdd.md) gives independent direct states on both sides of escape.
+
+### Roots limited by rounding
+
+On a slow arc through periapsis the time equation cancels. Its terms add up to
+
+```text
+S = |τ| + |G₁| + |σ|G₂ + |G₃|           α ≤ 0
+S = |τ| + x + |σ|G₂ + |1−α|G₃           α > 0
+```
+
+and S can be 23 times |τ| for kx ≤ 2, where k = √|α|. The first lunar flyby in the [test guide](tdd.md#flybys-at-the-limit-of-rounding), with eccentricity 1.06, reaches 15. Rounding of these terms can then exceed 8ε |τ| at the best representable anomaly. Two adjacent floats bracket the root, neither meets the tolerance, and most of the iteration budget is unused. This is a limit of the evaluation, so it is not reported as `NoConvergence`.
+
+Let B bound the rounding of the evaluated equation. Counting operations gives B ≤ 3.25ε S for the series and for the trigonometric form over one turn, and less than 6ε S for the exponential form. Use 6ε S. With opposite signs at adjacent anomalies, the smaller residual is at most B plus half a step of the equation. Half a step reaches 0.85ε S for an unbound orbit at kx = 2, so the total stays below 6.85ε S. Once the bracket is closed, accept its better end if the residual is at most 8ε S. The grouped form of the [next section](#incoming-hyperbolas) can raise the sum of magnitudes by up to 19 percent near kx = 2. Its rounding still counts to less than 5.4ε S and is covered by the same allowance.
+
+The equation returns the elapsed time that belongs to an anomaly. The state at that anomaly is therefore exact for a time within |F| + 6ε S ≤ 14ε S of the request. Require this error to be at most 10⁻⁷ of the crossing time ρ/√(2/ρ − α). If it is not, the endpoint is unresolved and the call returns `OutOfRange`. A sign change alone never accepts a root, and the search limits stay the same. The [error table](#failure-and-precision) lists what still gives `NoConvergence`.
 
 ### Incoming hyperbolas
 
@@ -117,7 +132,7 @@ A small radius and a high speed can make the position sensitive to absolute time
 
 ### Terminal precision on hyperbolic arcs
 
-On incoming and outgoing arcs at large kx, adjacent representable values of x can straddle the root without meeting the time residual budget. When kx > 2 throughout that final interval, switch to z = expm1(kx). With A = z/(1+z), evaluate G₁ = (z+A)/(2k), G₂ = zA/(2k²) and x = log1p(z)/k. Use the same physical time equation and derivative as on the original branch. Re-evaluate the transformed endpoints before bisection. Accept a resolved root only under the existing residual and correction criteria. If neither endpoint passes, require a signed bracket in z. Endpoint probes and refinement consume the remaining root budget. This improves the resolution of the time calculation while retaining the 8ε tests and iteration cap.
+On incoming and outgoing arcs at large kx, adjacent representable values of x can straddle the root without meeting the time residual budget. When kx > 2 throughout that final interval, switch to z = expm1(kx). With A = z/(1+z), evaluate G₁ = (z+A)/(2k), G₂ = zA/(2k²) and x = log1p(z)/k. Use the same physical time equation and derivative as on the original branch. Re-evaluate the transformed endpoints before bisection. Accept a resolved root under the existing residual and correction criteria. Endpoint probes and refinement consume the remaining root budget. This improves the resolution of the time calculation while retaining the iteration cap. Two more exits are defensive. If the bracket in z closes first, or if rounding of the changed variable leaves both of its ends on one side, the rounding bound above judges the better end. No public input is known to reach either of them. Only a test inside the module does.
 
 ### Energy near escape
 
@@ -129,7 +144,33 @@ A parabola can have exactly zero energy even when the squares of its Cartesian c
 
 An orbit may still be resolvable without proof of zero energy. The initial uncertainty estimate for compensated α is η = 64ε² + 4ε|α|. If η > 10⁻⁷ |α| and η |τ|^(2/3) > 10⁻⁷, use the actual residuals to check whether the uncertainty can be bounded more tightly. For scaled candidate radius R and squared speed W, form the signed remainders of |p₀|² − R² and |v₀|² − W. The leading nonoverlapping terms refine the estimate of α. The uncertainty allowance includes omitted low terms, residual underflow, the second-order radius term and the product of the radius and squared-speed corrections. For example, an unrepresentably small radial square may still have a negligible effect over the requested duration.
 
+For a bound orbit the sharpest expansion, described [below](#elapsed-phase-and-velocity-near-apoapsis), is used only once the mean anomaly can reach one radian. For α below about 3 × 10⁻²³ this can leave a band of shorter durations that return `OutOfRange` although shorter and longer ones compute. With unit μ, r₀ = (1, 2⁻²⁶(1 − 2⁻²⁶), 0) and v₀ = (1, 1 − 2⁻⁵³, 0) the band covers about 5.6 × 10³³ to 5.9 × 10³⁴ s.
+
 Apply the same two resolution inequalities with the tighter bound when available. Insufficient resolution gives `OutOfRange` after the bounded solve so a search that exhausts its bracket still reports `NoConvergence`. This is a conditioning estimate. It does not guarantee correct rounding for every input.
+
+### Where the radial direction is certified
+
+The product r·v is zero at an apsis. Inside a small time window around it no calculation in binary64 can certify its sign. In oblique axes even a certified sign can be lost when the components of r and v are rounded. This says nothing about the accuracy of the two vectors.
+
+In units of √(μ/a) write D = 1 − e cos E for the radius over a. Then |dv/dE| = 1/D and |v|² = (2−D)/D, so the relative change of the velocity vector per radian of eccentric anomaly is
+
+```text
+|dv/dE| / |v| = 1/√(D(2−D)) ≤ 1/√(1−e²)
+```
+
+with equality at the apsides. On the outer half of the orbit, D ≥ 1, the position changes by at most its own length per radian. An anomaly error δ therefore changes the velocity by at most δ/√(1−e²) of its size, whichever side of the apsis the endpoint falls on. If the sign is unresolved, the radial speed itself is smaller than its error. Both signs then describe the same state within the error already accepted.
+
+An unresolved sign is therefore no reason to refuse a state, and the bound gives no eccentricity beyond which it would become one. Slow and steep ballistic arcs show this. A start from the lunar surface at (50, 50) m/s has 1 − e² = 0.0018 and an amplification of 24, but δ is close to rounding. The state at its apoapsis is accurate to about 10⁻¹¹ m and 10⁻¹⁴ m/s.
+
+**A bound start with α ≤ 2⁻⁸ requires a certified radial sign at endpoints with αρ ≥ 1.** Here α = |r₀|/a = 2 − |r₀||v₀|²/μ and ρ is the ratio of final to initial radius. Classify α with an interval. If the uncertainty of the raw estimate overlaps 2⁻⁸, use the norm and squared-speed remainders to expand (2−2⁻⁸)μ − |r₀||v₀|², carrying the low part of the target product. Its uncertainty scales with this difference instead of the rounding of α. An interval still touching zero retains the signed check, including exact equality. Include the estimated radius uncertainty when classifying the endpoint. Check the physical sign and the dot product of the returned components, even where only the signed estimate applies.
+
+The limit 2⁻⁸ is a choice. It keeps the check for turning points so distant that the direction of motion is the main information about the state. The examples of the [test guide](tdd.md#where-the-signed-certificate-applies) that depend on the check reach α = 1/500, and 2⁻⁸ is the smallest power of two above them. The physical meaning follows from ρ ≥ 1/α and e ≥ 1 − α. The endpoint is at least 256 starting radii away and the apoapsis at least 2/α − 1 = 511. For a start at the surface of the Earth that is 3.3 million km or more, reached after about 120 days or more. For the Moon it is 0.89 million km and 154 days. The attraction of a single body no longer describes the motion there.
+
+A start beyond the semi-major axis has α > 1, even for an orbit whose eccentricity approaches one. The [short outward arc](#short-motion-near-a-radial-turning-point) check requires α − 1 to exceed the energy uncertainty, a resolved outward start along the signed arc and a radius change that can round away. Ordinary apsis arrivals remain subject to the vector and phase limits. The radial product can be below the rounding uncertainty of the returned components in these cases. Near periapsis the [local time scale](#failure-and-precision) bounds the error.
+
+One case meets the requirement without an estimate of its own. If a tangential departure from periapsis does not end near an odd half turn, its elapsed interval excludes the turning point.
+
+A compensated phase can resolve the sign at a scale smaller than the rounding of the returned components. Every supplied radial certificate, including the general estimate's, is compared with a compensated dot product of the returned vectors. If that dot cannot express the certified sign, propagation returns `OutOfRange`.
 
 ### Elapsed phase and velocity near apoapsis
 
@@ -137,7 +178,7 @@ Two tests address different failure modes on nearly parabolic ellipses. The half
 
 The elapsed mean anomaly is M = |τ|α√α. To detect when α could be positive (a bound orbit), form an upper estimate of α from the raw scaled speed and its rounding allowance. A small computed negative value can still have a positive upper endpoint. For |α| below 2⁻¹⁰ and possible M ≥ 1 radian, check the energy with extra precision even when the ordinary long-duration trigger would not apply. This branch covers the first apoapsis of orbits with very large radius growth. The thresholds select the arithmetic used for an arc. They impose no limit on seconds.
 
-A tangential start at periapsis reaches apoapsis after an odd number of half periods. Even at moderate eccentricity, if the uncertainty interval for M includes an odd multiple of π, refine the energy before solving. This preserves well-resolved tangential transfers. For a start with resolved radial motion, use the actual endpoint to check the turning point independently of the threshold used to select the energy calculation.
+A tangential start at periapsis reaches apoapsis after an odd number of half periods. Even at moderate eccentricity, if the uncertainty interval for M includes an odd multiple of π, refine the energy before solving. This preserves well-resolved tangential transfers. For a start near escape with resolved radial motion, use the actual endpoint to check the turning point independently of the threshold used to select the energy calculation.
 
 The initial radial motion matters even for nearly tangential input. Write C = 1 − α and B = √α |σ|, where σ is the initial radial velocity in circular-speed units. For C > 0, the absolute initial mean anomaly is atan(B/C) − B. It lies between zero and αB/C. A bound on this displacement, including uncertainty in the dot product, can therefore select the more precise phase even when the elapsed interval alone misses the turning point.
 
@@ -149,7 +190,7 @@ z = mπ − θ
 g + 2b = z + (1−α) sin z + b(1−cos z)
 ```
 
-Here θ advances along the original direction of time and b is the starting radial speed in circular-speed units multiplied by √α and the sign of the original duration. Use a compensated dot product and high and low parts of the factors, including π². The gap uncertainty includes 32768ε²(1 + M)/α for cancellation and 64ε|g| for relative rounding. When |g| + 2|b| ≤ 2⁻²⁴, use z ≈ (g + 2b)/(2−α) with a remainder allowance proportional to z²(|z|+|b|). In this narrow interval sin θ ≈ z and 1 − cos θ ≈ 2 − z²/2. Keep the original duration sign even if period reduction changed the direction of the residual arc. The ordinary bounded solve still has to pass. Check both the sign margin of (1−α)z − b and the direction of radial motion from the returned components. Propagate the offset uncertainty using the actual coefficient 1−α and its uncertainty. A compensated dot product checks the represented output even if the two largest products nearly cancel. A failed sign check returns `OutOfRange`.
+Here θ advances along the original direction of time and b is the starting radial speed in circular-speed units multiplied by √α and the sign of the original duration. Use a compensated dot product and high and low parts of the factors, including π². The gap uncertainty includes 32768ε²(1 + M)/α for cancellation and 64ε|g| for relative rounding. When |g| + 2|b| ≤ 2⁻²⁴, use z ≈ (g + 2b)/(2−α) with a remainder allowance proportional to z²(|z|+|b|). In this narrow interval sin θ ≈ z and 1 − cos θ ≈ 2 − z²/2. Keep the original duration sign even if period reduction changed the direction of the residual arc. The ordinary bounded solve still has to pass. Near escape check both the sign margin of (1−α)z − b and the direction of radial motion from the returned components. Propagate the offset uncertainty using the actual coefficient 1−α and its uncertainty. A compensated dot product checks the represented output even if the two largest products nearly cancel. A failed sign check returns `OutOfRange`. Any other transfer uses the same offset for its accuracy and needs neither check.
 
 When the estimated energy interval excludes zero, the exact-parabola certificate cannot change the result. For a resolved tangential departure the gap calculation forms its own low part of N. Once the first compensated estimate resolves the energy within 10⁻⁷ relatively, that path need not also expand the energy separately.
 
@@ -167,7 +208,26 @@ s = (1−α) sin θ + b cos θ
 H = √α |q × u|
 ```
 
-The sign of s gives the direction of radial motion in the signed solve. The speed in units of V√α is √(s² + H²)/D. The derivative of s is e cos E, so an angle uncertainty contributes at most the eccentricity times that uncertainty to the signed radial numerator. A conservative eccentricity bound is |1 − α| + |b| plus uncertainties of both coefficients. For a sensitive noncircular endpoint on the outer half of the ellipse (D ≥ 1, or e cos E ≤ 0), estimate the residual uncertainty Q from elapsed phase, initial coefficients, arithmetic and the root tolerance. This conditioning matters at later visits to apoapsis as well as the first. Establish a lower bound Dₘᵢₙ ≥ D/2 for the derivative over a displacement of 2Q/D, including coefficient and evaluation errors. Use that full interval to bound the derivative. The mean-value theorem then bounds the actual root displacement by Q/Dₘᵢₙ. Use this tighter bound with a 64ε rounding allowance for the angular contribution to radial uncertainty. Retain the separate coefficient and evaluation errors. The derivative of the velocity vector in units of V√α has norm 1/D per radian, so the velocity error from this displacement is at most Q/Dₘᵢₙ². Round the estimate upward with a 64ε allowance and account separately for the numerator, denominator and scale. Require both a resolved sign and estimated relative velocity error within 10⁻⁸. Check the direction again after reconstruction in physical units. An unresolved sign or velocity gives `OutOfRange`. The global and local phase policies below apply independently.
+The sign of s gives the direction of radial motion in the signed solve. The speed in units of V√α is √(s² + H²)/D. The derivative of s is e cos E, so an angle uncertainty contributes at most the eccentricity times that uncertainty to the signed radial numerator. A conservative eccentricity bound is |1 − α| + |b| plus uncertainties of both coefficients. On the outer half of the ellipse (D ≥ 1, or e cos E ≤ 0), estimate the residual uncertainty Q from elapsed phase, initial coefficients, arithmetic and the root tolerance. This conditioning matters at later visits to apoapsis as well as the first. Establish a lower bound Dₘᵢₙ ≥ D/2 for the derivative over a displacement of 2Q/D, including coefficient and evaluation errors. Use that full interval to bound the derivative. The mean-value theorem then bounds the actual root displacement by Q/Dₘᵢₙ. Use this tighter bound with a 64ε rounding allowance for the angular contribution to radial uncertainty. Retain the separate coefficient and evaluation errors. The derivative of the velocity vector in units of V√α has norm 1/D per radian, so the velocity error from this displacement is at most Q/Dₘᵢₙ². Round the estimate upward with a 64ε allowance and account separately for the numerator, denominator and scale. Apply the relative velocity bound of 10⁻⁸ in the listed velocity-estimate cases. The signed rule can apply independently and also compares the certified direction with the returned components. A failed applicable bound gives `OutOfRange`. The global and local phase policies below apply independently.
+
+Make this estimate at endpoints with D ≥ 1 in three cases.
+
+* Periods were removed and the start is not tangential. After tens of thousands of turns this also refuses ordinary ellipses.
+* No period was removed, the start is not tangential, the radius has grown and 1 − e² ≤ 2⁻⁷.
+* |α| < 2⁻¹⁰ and the mean anomaly can reach one radian, for any start.
+
+Two local estimates with the same limit take its place where they apply. One belongs to every [compensated time](#folded-returns-from-apoapsis), the other to [short arcs](#short-motion-near-a-radial-turning-point) from beyond the semi-major axis. A start is tangential if its radial speed is at most 64ε of the local circular speed.
+
+No other arc has a velocity estimate. In particular, a tangential start after removed periods has none outside the third case, unless a compensated time replaces the reduced one. This includes a return to its own apoapsis after whole turns when the phase is unambiguous. The offset above keeps an arrival very close to an odd half turn accurate. Outside the velocity-estimate cases, the phase policies apply and velocity can miss 10⁻⁸ after many turns. The signed estimate remains applicable on the protected outer half.
+
+The [local policy](#failure-and-precision) accepts a time error of 10⁻⁷ √(r³/μ). In that time the velocity changes by at most 10⁻⁷ √(μ/r). This is 10⁻⁷/√(2 − r/a) of its size, at most 3.2 × 10⁻⁶ for a departure from periapsis with α ≥ 2⁻¹⁰. Measured errors reach about 3 × 10⁻⁷ close to that limit, about as much as one rounding of each input causes. For unit μ and r₀ = (1, 0, 0) take the tangential speed with bits `3ff69f2bf3593898`, which gives e = 0.999. After 2,924.5 turns, at time bits `41c157100b78e8a2`, the velocity is wrong by 3.3 × 10⁻⁸ of its size. With an additional radial speed of 10⁻¹² the estimate applies and refuses the same request.
+
+With 1 − e² > 2⁻⁷ an arc without a removed period cannot reach the limit, so the general velocity estimate is skipped. The local short-arc estimate has its own conditions. There α ≥ 1 − e > 2⁻⁸ and |u|² < 2. The energy uncertainty is at most 128ε and its relative size below 2¹⁵ε. With M ≤ π this gives
+
+```text
+Q < π(64 + 2¹⁶)ε + 2√2·2¹¹ε + 600ε < 2.2·10⁵ε < 4.9·10⁻¹¹
+|δv|/|v| ≤ √128 Q + 2·10⁻¹¹ < 6·10⁻¹⁰.
+```
 
 ### Checking the reduced phase
 
@@ -190,39 +250,29 @@ When the initial radial velocity is nonzero, a possible return to apoapsis can b
 
 For a tangential outer start the large-radius region D ≥ 1.5 lies within π/3 in eccentric anomaly of apoapsis. This follows from D = 1 + e cos θ and e < 1. The mean anomaly there is below π/3 + sin(π/3) relative to the center. A two-radian interval with a phase allowance covers it while leaving opposite-apsis transfers on the ordinary path. Within the first radian, the starting tangential speed is a lower estimate of the orbital speed. A small phase error compared with that scale and an unambiguous radial direction can avoid the extra calculation.
 
-At a short corrected increment, the numerical uncertainty in the local solve scales with the reduced time and sine terms. Include the error in the compensated gap separately. Check velocity reconstruction at the actual endpoint speed and the physical radial sign on the final components. A tangential starting epoch has no radial sign to preserve at exact return. A remainder that rounds to zero on the ordinary path is distinct from a requested zero duration. At α ≥ 1.5, check a nominal identity using the zero-anomaly sample with G₁ = G₂ = 0 and ρ = 1. Require velocity resolution and check the radial sign for a non-apsidal start. On an unreduced arc a rounded radius alone cannot establish that the trajectory has stayed on one side of apoapsis. These numerical estimates do not establish a uniform error bound over all inputs.
+At a short corrected increment, the numerical uncertainty in the local solve scales with the reduced time and sine terms. Include the error in the compensated gap separately. Check velocity reconstruction at the actual endpoint speed. For a start near escape also check the physical radial sign on the final components. A remainder that rounds to zero is distinct from a requested zero duration. For a tangential start, the outer-phase refinement requires α − 1 to exceed the energy uncertainty. A nearly circular start can therefore retain a zero remainder even with α just above one. If the selected time is zero, returning the initial state still requires the crossing and local phase checks. On an unreduced arc a rounded radius alone cannot establish that the trajectory has stayed on one side of apoapsis. These numerical estimates do not establish a uniform error bound over all inputs.
 
 ### Short motion near a radial turning point
 
-On a short outward arc, the radius can increase by less than half the distance between two consecutive floating-point values. The radial velocity can still change sign. In dimensionless variables let h = r · v and ρ = |r|. The force law and energy relation give h′ = 1/ρ − α and h″ = −h/ρ³. Around the initial epoch ρ = 1, with initial radial term σ and signed dimensionless time τ, the cubic expansion is
+On a short outward arc the radius can grow by less than half the distance between two consecutive floating-point values, and the radial velocity can still change sign. A rounded radius alone cannot show on which side of apoapsis the arc ends. In dimensionless variables let h = r · v and ρ = |r|. The force law and energy relation give h′ = 1/ρ − α and h″ = −h/ρ³. From the initial epoch ρ = 1, with initial radial term σ and signed dimensionless time τ, the radial term starts as σ + (1 − α)τ. The two parts nearly cancel at a turn.
+
+For a bound orbit, |d(ρ³ᐟ²)/dτ| ≤ 3√2/2. For |τ| ≤ 1/4 this implies ρ > 1/2 over the interval. Let B be the maximum of |h| over it. Twice integrating the equation for h″ bounds the deviation from linear motion by 4τ²B. Hence
 
 ```text
-h(τ) = σ + (1 − α)τ − στ²/2 + (3σ² − (1 − α))τ³/6 + R₄.
+B ≤ (|σ| + |1 − α| |τ|) / (1 − 4τ²).
 ```
 
-The first two terms nearly cancel at a turn. In consistent binary-scaled physical units let L be the starting radius, W the initial squared speed, H the starting position-velocity dot product and t the signed time. After multiplication by L√(μL) the expansion through cubic order becomes
+Apply the local estimate only on an unreduced short arc whose starting radius is resolvably beyond the semi-major axis. This requires α − 1 to exceed the estimated uncertainty in α. For 1 − e² ≤ 2⁻⁷, check a non-tangential outward displacement or possible radial cancellation. For any shape, when the whole-radius uncertainty overlaps the starting radius, check a resolved outward start or possible radial cancellation. If the ordinary radial dot is inconclusive, use the signed expansion of the represented input products in power-of-two units. Require its leading part to exceed the low part and the underflow allowance. An exactly tangential or inward start does not activate this outward check. Evaluate the small radius increment directly. If its bound overlaps the radius rounding interval at the initial epoch, recompute its energy and radial terms from the represented inputs with compensation before deciding that growth may be invisible.
 
-```text
-U = L H
-V = (L W − μ)t
-τ² = μt²/L³
-L√(μL) h ≈ U + V + τ² [−U/2 + (3U H t/L² − V)/6].
-```
+When growth can round away, bound the deviation of h from σ + (1 − α)τ by (5/2)τ²B. The bound follows from ρ⁻³ < 5 on this interval. If that estimate does not resolve the sign, retain the low parts of the linear and cubic terms in binary-scaled units and bound the higher orders. Use the retained dot expansion to scale its second-order uncertainty even when the input products are large and nearly cancel. The centered phase estimate below is a fallback. For a nearly circular signed turn, form C = α−1 directly as a paired energy residual and include its absolute uncertainty separately when dividing B by C. A required sign must be present in the returned components or the call gives `OutOfRange`.
 
-For a bound orbit, |d(ρ³ᐟ²)/dτ| ≤ 3√2/2. For |τ| ≤ 1/4 this implies ρ > 1/2 over the interval. Energy gives h² ≤ 2ρ and |h′| ≤ 2. Differentiating twice more gives h⁽⁴⁾ = h/ρ⁶ + 9hh′/ρ⁵ − 15h³/ρ⁷, so |h⁽⁴⁾| ≤ 2560 |h|. Let B be the maximum of |h| over this interval. Twice integrating the equation for h″ bounds the deviation from linear motion by 4τ²B. Hence
+The local velocity estimate scales its phase allowance with the short elapsed mean anomaly. It includes the error of the initial radial term using the sum of absolute component products. This keeps small motions such as a slow drift of 0.1 mm/s from the lunar surface in range. The duration limit of 1/4 selects the short estimate. No additional universal-variable root search is needed.
 
-```text
-B ≤ (|σ| + |1 − α| |τ|) / (1 − 4τ²)
-|R₄| ≤ 107 B |τ|⁴.
-```
+### Compensated radial product near apoapsis
 
-This estimate contracts with the small radial motion of a nearly circular orbit. Use upper estimates of the time and both coefficients. Keep the 4τ²B bound when selecting arcs for further checks. Within this set the same radius inequality gives ρ⁻³ ≤ (1 − 3√2/8)⁻² < 5. Integrating |h″| ≤ 5B twice gives a sharper bound (5/2)τ²B on the deviation from linear motion. Use it only to decide whether the linear term already proves the sign. The same coefficient and arithmetic uncertainties apply. This leaves both the velocity test and the final check on returned components in force.
+On the ordinary outer half, refine the radial product only when the solved value is small compared with its coefficient and phase errors. Use the actual signed input duration to form B = √α σ with the sign of travel, and C = |1 − α|. The mean offset ΔM from apoapsis is M − mπ − B + atan(B/C) for an inner start and M − mπ − B − atan(B/C) for an outer start, with odd or even m respectively. Form the clock and coefficients in binary-scaled high and low parts. Compare the candidate offset with an inexpensive interval for atan from its integral before evaluating the precise series. Use the complementary angle for large arguments, halve twice, and evaluate 20 alternating terms. Include the first omitted term and second-order arithmetic errors in the bound. Circular chains remain on the inexpensive path when their endpoint cannot lie close to the apex of an eccentric orbit.
 
-When the sharper linear estimate cannot separate the sign, the cubic expression provides a second check using high and low parts of the products in U and V. Include allowances for arithmetic in those products, the cubic correction and truncation. The interval for the series selects a proof method, without imposing a maximum flight duration. A longer arc or an inconclusive series can still use the ordinary angular check when applicable.
-
-A conservative remainder can cover zero even when the endpoint has already passed apoapsis and is moving inward. In particular, the radius can be equal to or less than the initial radius again. If the short expansion is inconclusive, use the angular certificate at the solved endpoint. When the ordinary outer-radius check is unavailable, the local phase estimate must resolve both radial direction and velocity. Multiply the certified radial term in the solve direction by the sign of the time increment exactly once. This fallback requires no additional root search.
-
-For a short unreduced arc the phase uncertainty scales with the actual elapsed mean anomaly. No multiple of π has been subtracted. Include the error of the initial radial term using the sum of absolute component products. Check velocity independently of the radial estimate and verify the certified sign against a compensated dot of the actual returned coordinates. When a turn cannot be resolved or reconstruction loses the certified direction, report `OutOfRange`.
+At E = π + u, ΔM = u + e sin u. For the accepted small offset, approximate −e sin u by −e ΔM/(1+e), with error at most e |ΔM|³/[6(1+e)]. These give the radial product in binary-scaled physical units. Correct the velocity along the represented radius to preserve the angular momentum before rounding. If rounding loses the resolved sign, recover the component on the largest radius axis from the radial dot. Preserve the numerator’s low part through the dependent division. One directed rounding step is available for that component. Bound the total correction in circular-speed units and by 10⁻⁸ of the final speed, and check its effect on angular momentum and the represented orbital plane. Preserve a correct original direction when the correction cannot express it. The near-escape output sign test still uses the original velocity reconstruction and can refuse its sign loss independently.
 
 ## Failure and precision
 
@@ -236,7 +286,13 @@ Raw vectors, tuple construction and their arithmetic use ordinary floating-point
 | `SingularOrigin` | Zero displacement from a point source |
 | `DegenerateOrbit` | Rest, radial motion or unresolved angular momentum |
 | `OutOfRange` | An arithmetic scale, output or requested orbital phase is outside the numerical domain |
-| `NoConvergence` | The bounded solver could not establish a solution |
+| `NoConvergence` | No root of the time equation was established. The three sources are listed below. |
+
+Propagation returns `NoConvergence` in exactly these situations.
+
+* A budget is exhausted. The search allows 64 bracket doublings and then 96 root steps, which include the refinement in expm1(kx). An exactly parabolic start needs more than 64 doublings beyond about 10⁵⁷ dimensionless time units.
+* No finite sample brackets the root because the scales leave the exponent range. The hyperbolic functions overflow for kx above about 709.78, and the radius ratio can exceed the largest binary64 value at durations near 10³⁰⁸.
+* The bracket cannot shrink any further and its better end leaves a residual above the [rounding bound](#roots-limited-by-rounding). This occurs at speeds near 10¹⁵³ times the local circular speed, where x² is subnormal and has lost its precision.
 
 Validate μ and the sphere radius before evaluating a field, including at the center. The gravity implementation scales by powers of two when the ordinary formula would lose a representable component. A field whose components all underflow away from the center gives `OutOfRange`. Individual components can round to zero. A transform can also report `OutOfRange` if an intermediate cross product or sum overflows.
 
